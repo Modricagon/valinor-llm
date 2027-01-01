@@ -2956,3 +2956,97 @@ TEST_CASE("WP2.3B: LoRA-keyed KvCacheFingerprint, .valkv round-trip, RAM/Disk/Le
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+
+TEST_CASE("CAT3-R5-M4 (L2): SystemPromptLearner bounds recent_prompts_by_lora_ namespaces & unpinned records_") {
+    const auto dir        = make_clean_temp_dir("cat3_r5_m4_learner_caps");
+    const auto store_path = dir / "learned-prefixes.json";
+
+    FakeClock clk;
+    const auto fp = make_test_fp(
+        1u, 0u, valinor::engine::kernels::KvDtype::Q8, valinor::engine::kernels::KvDtype::Q4, "m_l2_caps");
+
+    // 1. Cap recent_prompts_by_lora_ outer map (default 64, custom cap 8) preserving base (0ull) namespace
+    {
+        PromptLearnerConfig lcfg{};
+        lcfg.enabled              = true;
+        lcfg.store_path           = store_path;
+        lcfg.min_tokens           = 32u;
+        lcfg.min_hits             = 3u;
+        lcfg.max_pinned           = 4u;
+        lcfg.history_cap          = 8u;
+        lcfg.max_lora_namespaces  = 8u;
+        lcfg.max_unpinned_records = 12u;
+
+        SystemPromptLearner learner(lcfg, &clk);
+        REQUIRE(learner.load(fp).ok());
+
+        // Seed base (0ull) namespace first, then flood 40 unique LoRA fingerprints.
+        const auto base_prompt = make_token_vec(100, 32u);
+        (void)learner.observe_prompt(base_prompt, /*explicit_ephemeral_hint=*/false, /*lora_fingerprint=*/0ull);
+        for (uint64_t lfp = 1ull; lfp <= 40ull; ++lfp) {
+            clk.advance_sec(1);
+            const auto p = make_token_vec(static_cast<int32_t>(1000 + lfp * 100), 32u);
+            (void)learner.observe_prompt(p, false, lfp);
+            CHECK(learner.lora_namespace_count() <= 8u);
+        }
+        CHECK(learner.lora_namespace_count() == 8u);
+
+        // Base (0ull) namespace MUST still have its history intact -> second base prompt discovers LCP!
+        const auto d_base2 = learner.observe_prompt(base_prompt, false, 0ull);
+        CHECK(learner.tracked_count() >= 1u);
+        (void)d_base2;
+
+        // 2. Cap unpinned entries in records_ (evict lowest-hit / oldest unpinned, NEVER pinned!)
+        // Promote 2 pinned prefixes first (each observed 3 times -> hit_count >= min_hits=3)
+        for (int p = 0; p < 2; ++p) {
+            const auto sp = make_token_vec(50000 + p * 500, 32u);
+            (void)learner.observe_prompt(sp, true, 0ull);
+            clk.advance_sec(1);
+            (void)learner.observe_prompt(sp, true, 0ull);
+            clk.advance_sec(1);
+            const auto d = learner.observe_prompt(sp, true, 0ull);
+            CHECK(d.should_promote_pin);
+        }
+        CHECK(learner.pinned_count() == 2u);
+
+        // Flood 40 unique single-hit unpinned candidates via explicit_ephemeral_hint
+        for (int u = 0; u < 40; ++u) {
+            clk.advance_sec(1);
+            const auto up = make_token_vec(70000 + u * 200, 32u);
+            (void)learner.observe_prompt(up, /*explicit_ephemeral_hint=*/true, 0ull);
+            CHECK(learner.unpinned_count() <= 12u);
+            CHECK(learner.pinned_count() == 2u); // Pinned records NEVER evicted by unpinned cap!
+        }
+        CHECK(learner.unpinned_count() == 12u);
+        CHECK(learner.tracked_count() == 14u); // 2 pinned + 12 unpinned
+
+        // Persist and reload with a stricter unpinned cap (4) -> load() prunes excess unpinned records!
+        REQUIRE(learner.save().ok());
+
+        PromptLearnerConfig strict_cfg = lcfg;
+        strict_cfg.max_unpinned_records = 4u;
+        SystemPromptLearner learner2(strict_cfg, &clk);
+        REQUIRE(learner2.load(fp).ok());
+        CHECK(learner2.pinned_count() == 2u);
+        CHECK(learner2.unpinned_count() == 4u);
+        CHECK(learner2.tracked_count() == 6u);
+        CHECK(learner2.is_dirty());
+    }
+
+    // 3. Edge case: max_lora_namespaces == 1 fallback when base (0ull) + non-base coexist
+    {
+        PromptLearnerConfig tiny_cfg{};
+        tiny_cfg.enabled              = true;
+        tiny_cfg.min_tokens           = 32u;
+        tiny_cfg.max_lora_namespaces  = 1u;
+        tiny_cfg.max_unpinned_records = 2u;
+        SystemPromptLearner tiny(tiny_cfg, &clk);
+        REQUIRE(tiny.load(fp).ok());
+        (void)tiny.observe_prompt(make_token_vec(1, 32u), false, 0ull);
+        (void)tiny.observe_prompt(make_token_vec(2, 32u), false, 99ull);
+        CHECK(tiny.lora_namespace_count() == 1u);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}

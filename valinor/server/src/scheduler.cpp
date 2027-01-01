@@ -2933,15 +2933,17 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
             fail_slot(slot, sres.status());
             return;
         }
-        if (use_bounded_slice && slice_tokens >= 16u && sres.value().prefilled_tokens >= slice_tokens) {
+        const uint32_t prefilled_toks = sres.value().prefilled_tokens;
+        if (use_bounded_slice && prefilled_toks >= 16u) {
             const double slice_ms = static_cast<double>(now_steady_ns(clock_) - t_slice_start_ns) / 1e6;
             if (slice_ms >= 0.5) {
-                if (last_interleave_slice_tokens_ == slice_tokens && ema_interleave_slice_ms_ > 0.0) {
+                const uint32_t measured_toks = std::clamp<uint32_t>(prefilled_toks & ~15u, 16u, 128u);
+                if (last_interleave_slice_tokens_ == measured_toks && ema_interleave_slice_ms_ > 0.0) {
                     ema_interleave_slice_ms_ = 0.5 * ema_interleave_slice_ms_ + 0.5 * slice_ms;
                 } else {
                     ema_interleave_slice_ms_ = slice_ms;
                 }
-                last_interleave_slice_tokens_ = slice_tokens;
+                last_interleave_slice_tokens_ = measured_toks;
             }
         }
         completed             = sres.value().completed;
@@ -3641,6 +3643,25 @@ core::Status ServerScheduler::load_model_on_worker(const ModelLoadSpec& spec, bo
             "model hot-swap loader is not configured on this server (prior_model_state=" + prior_state + ")");
     }
 
+    // CAT4-R5-H1: Preflight path/format/arch/LoRA checks BEFORE unloading the active model
+    // so invalid or incompatible POST /api/models/load requests preserve the running model with 0 downtime!
+    if (cfg_.model_preflight) {
+        if (auto pst = cfg_.model_preflight(spec); !pst.ok()) {
+            const std::string prior_state =
+                had_prior_model ? ("retained (" + prior_model_id + ")") : std::string("unloaded");
+            (void)core::log_diag_error(
+                "server",
+                "hot-swap",
+                "Model hot-swap preflight rejected target model; active model retained",
+                "target_model=" + spec.model_path + " error=" + pst.to_string() +
+                    " prior_model_state=" + prior_state,
+                "Verify the GGUF/LoRA path, format, and architecture compatibility, then retry POST /api/models/load.");
+            return core::Status::Error(
+                pst.code,
+                pst.message + " (prior_model_state=" + prior_state + ")");
+        }
+    }
+
     // Unload active model FIRST: guaranteed 0 peak overlap VRAM!
     if (had_prior_model) {
         unload_model_on_worker(spec.force, /*is_idle_unload=*/false);
@@ -3684,6 +3705,20 @@ core::Status ServerScheduler::load_model_on_worker(const ModelLoadSpec& spec, bo
     }
 
     lora_hook_                    = std::move(bundle.lora_hook);
+    if (bundle.default_lora_adapters.has_value()) {
+        cfg_.default_lora_adapters = std::move(*bundle.default_lora_adapters);
+    } else if (!lora_hook_) {
+        cfg_.default_lora_adapters.clear();
+    } else if (!cfg_.default_lora_adapters.empty()) {
+        std::vector<engine::hooks::ActiveLoraRef> kept;
+        kept.reserve(cfg_.default_lora_adapters.size());
+        for (const auto& ref : cfg_.default_lora_adapters) {
+            if (lora_hook_->registry().has_adapter(ref.adapter_id)) {
+                kept.push_back(ref);
+            }
+        }
+        cfg_.default_lora_adapters = std::move(kept);
+    }
     ema_interleave_slice_ms_      = 0.0;
     last_interleave_slice_tokens_ = 0u;
     ema_decode_step_ms_           = 0.0;
@@ -3787,7 +3822,7 @@ void ServerScheduler::run_bench_on_worker(const engine::bench::BenchConfig& cfg)
             "bench",
             "Built-in benchmark failed",
             "error=" + res.status().to_string(),
-            "Verify model state and VRAM headroom, then retry POST /api/bench/start.");
+            "Verify model state and VRAM headroom, then retry POST /api/bench/run.");
         bench_status_.state = AsyncTaskState::Failed;
         bench_status_.error = res.status().to_string();
     } else {
@@ -3908,7 +3943,7 @@ void ServerScheduler::run_autotune_on_worker(const engine::bench::AutoTuneConfig
             "autotune",
             "Built-in auto-tune failed",
             "error=" + res.status().to_string(),
-            "Verify model state and VRAM headroom, then retry POST /api/autotune/start.");
+            "Verify model state and VRAM headroom, then retry POST /api/autotune/run.");
         autotune_status_.state = AsyncTaskState::Failed;
         autotune_status_.error = res.status().to_string();
     } else {

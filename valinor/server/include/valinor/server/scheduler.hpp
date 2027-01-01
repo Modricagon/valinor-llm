@@ -174,11 +174,13 @@ struct LoadedModelBundle {
     std::string                                       model_path;
     std::string                                       draft_model_path;
     std::string                                       mmproj_path;
-    std::string                                       loop_adapter_path;
-    ModelLoadSpec                                     load_options{};
+    std::string                                               loop_adapter_path;
+    ModelLoadSpec                                             load_options{};
+    std::optional<std::vector<engine::hooks::ActiveLoraRef>>  default_lora_adapters;
 };
 
-using ModelLoaderFn = std::function<core::Result<LoadedModelBundle>(const ModelLoadSpec&)>;
+using ModelLoaderFn    = std::function<core::Result<LoadedModelBundle>(const ModelLoadSpec&)>;
+using ModelPreflightFn = std::function<core::Status(const ModelLoadSpec&)>;
 
 struct SchedulerConfig {
     std::string           model_id;
@@ -200,6 +202,7 @@ struct SchedulerConfig {
     bool               auto_reload_on_request   = true;
     uint32_t           idle_park_delay_ms       = 2000u; // Deferred idle D2H KV park delay (0 = immediate)
     std::vector<engine::hooks::ActiveLoraRef> default_lora_adapters; // Startup --lora-default adapters
+    ModelPreflightFn   model_preflight{};       // Optional preflight validator run BEFORE unload_model_on_worker()
 };
 
 struct PreTtftHeaderCandidates {

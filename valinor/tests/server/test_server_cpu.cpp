@@ -129,7 +129,10 @@ struct CpuServerStartOptions {
     std::shared_ptr<ConversationCacheManager> conversation_cache;
     std::shared_ptr<engine::vision::MuseVisionEncoder> vision_encoder;
     std::shared_ptr<engine::IModalityEncoder>          modality_encoder;
+    std::shared_ptr<engine::hooks::LoraHook>           lora_hook;
+    std::vector<engine::hooks::ActiveLoraRef>          default_lora_adapters;
     ModelLoaderFn                            model_loader;
+    ModelPreflightFn                         model_preflight;
     std::string                              chat_template_source;
     std::string                              initial_key_file_content =
         "# Valinor Managed API Keys (open access - authentication disabled)\n";
@@ -204,6 +207,8 @@ std::unique_ptr<CpuTestServer> start_cpu_server_opts(
     scfg.idle_unload_sec          = opts.idle_unload_sec;
     scfg.idle_park_delay_ms       = opts.idle_park_delay_ms;
     scfg.auto_reload_on_request   = opts.auto_reload_on_request;
+    scfg.default_lora_adapters    = opts.default_lora_adapters;
+    scfg.model_preflight          = opts.model_preflight;
 
     srv->scheduler = std::make_unique<ServerScheduler>(
         scfg,
@@ -220,7 +225,8 @@ std::unique_ptr<CpuTestServer> start_cpu_server_opts(
         nullptr,
         opts.vision_encoder,
         srv->monitor_store.get(),
-        opts.modality_encoder);
+        opts.modality_encoder,
+        opts.lora_hook);
     srv->scheduler->start();
 
     HttpServerConfig hcfg{};
@@ -324,9 +330,11 @@ TEST_CASE("B3/B4/L3/M3: Open-Access Comment-Only --api-key-file, Hot-Add/Hot-Rev
         CHECK(cli.Get("/dev/reconfigure")->status == 401);
         CHECK(cli.Post("/dev/reconfigure", R"({"no_graphs":true})", "application/json")->status == 401);
 
-        // /health & /metrics remain open without API key
+        // /health remains open without API key; /metrics is auth-protected (CAT4-R5-M1)!
         CHECK(cli.Get("/health")->status == 200);
-        CHECK(cli.Get("/metrics")->status == 200);
+        CHECK(cli.Get("/metrics")->status == 401);
+        CHECK(cli.Get("/metrics", laptop_bearer)->status == 200);
+        CHECK(cli.Get("/metrics", laptop_xkey)->status == 200);
 
         // Auth works with both Bearer and x-api-key, and L3 parses Launcher name "Chris Laptop"!
         CHECK(cli.Get("/v1/models", laptop_bearer)->status == 200);
@@ -1445,9 +1453,11 @@ TEST_CASE("WP1B.3: Per-API-Key Priority Lanes, HTTP 429 Quotas (max_concurrent/r
         REQUIRE(r4 != nullptr);
         CHECK(r4->status == 200);
 
-        // Verify Prometheus counter incremented
-        auto met = cli.Get("/metrics");
+        // Verify Prometheus counter incremented (CAT4-R5-M1: /metrics requires valid API key)
+        CHECK(cli.Get("/metrics")->status == 401);
+        auto met = cli.Get("/metrics", vip_hdr);
         REQUIRE(met != nullptr);
+        CHECK(met->status == 200);
         CHECK(met->body.find("valinor_quota_rejections_total ") != std::string::npos);
         CHECK(srv->api_keys->quota_rejections_total() >= 5u);
     }
@@ -2125,8 +2135,10 @@ TEST_CASE("WP1B.5: Zero-Restart Model Hot-Swap, Standby Mode, Auth, Error Rollba
         CHECK(inf->status == 503);
         CHECK(nlohmann::json::parse(inf->body)["error"]["type"] == "model_unloaded");
 
-        auto met = cli.Get("/metrics");
+        CHECK(cli.Get("/metrics")->status == 401);
+        auto met = cli.Get("/metrics", auth);
         REQUIRE(met != nullptr);
+        CHECK(met->status == 200);
         CHECK(met->body.find("valinor_model_loaded 0\n") != std::string::npos);
     }
 
@@ -2203,8 +2215,10 @@ TEST_CASE("WP1B.5: Zero-Restart Model Hot-Swap, Standby Mode, Auth, Error Rollba
         CHECK(inf_b->status == 200);
         CHECK(nlohmann::json::parse(inf_b->body)["choices"][0]["text"] == "world");
 
-        auto met = cli.Get("/metrics");
+        CHECK(cli.Get("/metrics")->status == 401);
+        auto met = cli.Get("/metrics", auth);
         REQUIRE(met != nullptr);
+        CHECK(met->status == 200);
         CHECK(met->body.find("valinor_model_loaded 1\n") != std::string::npos);
         CHECK(met->body.find("valinor_model_hotswaps_total 1\n") != std::string::npos);
         CHECK(met->body.find("valinor_loop_count_active 1\n") != std::string::npos);
@@ -2954,9 +2968,11 @@ TEST_CASE("WP1B.6 Server CPU: Monitor Web UI, --no-webui, One-Click Bench/AutoTu
         CHECK(cli.Post("/api/autotune/run", "{}", "application/json")->status == 401);
         CHECK(cli.Get("/api/autotune/status")->status == 401);
 
-        // Pre-image metrics & snapshot checks
-        auto m0 = cli.Get("/metrics");
+        // Pre-image metrics & snapshot checks (CAT4-R5-M1: /metrics requires auth)
+        CHECK(cli.Get("/metrics")->status == 401);
+        auto m0 = cli.Get("/metrics", auth);
         REQUIRE(m0 != nullptr);
+        CHECK(m0->status == 200);
         CHECK(m0->body.find("valinor_vision_encodes_total 0") != std::string::npos);
         CHECK(m0->body.find("valinor_vision_gpu_resident_bytes 0") != std::string::npos);
         auto sn0 = cli.Get("/api/snapshot", auth);
@@ -5890,12 +5906,20 @@ TEST_CASE("Hotfix: Omitted/null/-1 max_tokens defaults to kUnlimitedMaxTokens ac
         CHECK(parse_openai_completions_request({{"prompt", "hi"}, {"json_schema", 42}}, defs, "m").ok());
 
         CHECK_FALSE(parse_openai_chat_request({{"messages", "not_array"}}, defs, "m").ok());
+        // CAT4-R5-M2 (L1 Residual): non-object messages / content parts return InvalidArgument (HTTP 400),
+        // while valid messages with non-numeric reasoning_budget still parse cleanly!
+        CHECK_FALSE(parse_openai_chat_request({
+            {"messages", nlohmann::json::array({42})},
+        }, defs, "m").ok());
+        CHECK_FALSE(parse_openai_chat_request({
+            {"messages", nlohmann::json::array({
+                {{"role", "user"}, {"content", nlohmann::json::array({42})}},
+            })},
+        }, defs, "m").ok());
         CHECK(parse_openai_chat_request({
             {"messages", nlohmann::json::array({
-                42,
                 {{"role", "user"}},
                 {{"role", "user"}, {"content", nlohmann::json::array({
-                    42,
                     {{"type", "text"}, {"text", "hi"}},
                 })}},
             })},
@@ -10770,4 +10794,587 @@ TEST_CASE("M2 Audit M3: Cascade-3 GenericThink stays uncapped by default and enf
         CHECK(content.find("srv_budget_ok") != std::string::npos);
         REQUIRE(srv->runtime_store.apply_json({{"reasoning_budget", -1}}).ok());
     }
+}
+
+TEST_CASE("CAT4-R5-H1: POST /api/models/load Path Validation, Preflight Active-Model Retention & Cross-Arch LoRA Hot-Swap") {
+    auto write_minimal_arch_gguf = [](const std::filesystem::path& p, const std::string& arch) {
+        std::vector<uint8_t> out = {'G', 'G', 'U', 'F'};
+        auto push_le = [&out](auto v) {
+            const size_t n = out.size();
+            out.resize(n + sizeof(v));
+            std::memcpy(out.data() + n, &v, sizeof(v));
+        };
+        auto push_str = [&](std::string_view s) {
+            push_le(static_cast<uint64_t>(s.size()));
+            out.insert(out.end(), s.begin(), s.end());
+        };
+        push_le(uint32_t{3u}); // version
+        push_le(uint64_t{1u}); // tensor count
+        push_le(uint64_t{1u}); // kv count
+        push_str("general.architecture");
+        push_le(static_cast<uint32_t>(core::GgufValueType::String));
+        push_str(arch);
+        push_str("dummy.weight");
+        push_le(uint32_t{1u}); // n_dims
+        push_le(uint64_t{4u}); // dim[0]
+        push_le(static_cast<uint32_t>(core::GgufQuantType::F32));
+        push_le(uint64_t{0u}); // offset
+        while (out.size() % 32u != 0u) out.push_back(0u);
+        for (int i = 0; i < 4; ++i) push_le(float{1.0f});
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        REQUIRE(ofs.good());
+        ofs.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+        ofs.flush();
+        REQUIRE(ofs.good());
+    };
+
+    const auto root_dir   = make_temp_dir("cat4_r5_h1_hotswap");
+    const auto models_dir = root_dir / "models";
+    std::error_code ec;
+    std::filesystem::create_directories(models_dir, ec);
+
+    const auto muse_gguf    = models_dir / "muse.gguf";
+    const auto c3_gguf      = models_dir / "cascade3.gguf";
+    const auto bad_arch_g   = models_dir / "exotic.gguf";
+    const auto corrupt_g    = models_dir / "corrupt.gguf";
+    const auto outside_g    = root_dir / "outside_escape.gguf";
+    const auto muse_lora    = models_dir / "muse_style.gguf";
+    const auto c3_lora      = models_dir / "c3_style.gguf";
+    const auto bad_lora_g   = models_dir / "not_a_lora.gguf";
+
+    write_minimal_arch_gguf(muse_gguf, "muse-glimmer");
+    write_minimal_arch_gguf(c3_gguf, "nemotron_h_moe");
+    write_minimal_arch_gguf(bad_arch_g, "exotic_arch_v99");
+    write_minimal_arch_gguf(outside_g, "muse-glimmer");
+    write_minimal_arch_gguf(bad_lora_g, "muse-glimmer");
+    write_text_file(corrupt_g, "NOT_GGUF_DATA");
+
+    engine::hooks::SyntheticLoraSpec mls{};
+    mls.name         = "Muse-Style";
+    mls.architecture = "muse-glimmer";
+    mls.alpha        = 8.0f;
+    mls.pairs.push_back(engine::hooks::SyntheticLoraPairSpec{
+        0u, engine::ProjectionKind::AttnQ, 32u, 32u, 4u, core::GgufQuantType::F16, {}, {}});
+    REQUIRE(engine::hooks::write_synthetic_lora_gguf(muse_lora, mls).ok());
+
+    engine::hooks::SyntheticLoraSpec c3ls = mls;
+    c3ls.name         = "Cascade3-Style";
+    c3ls.architecture = "nemotron_h_moe";
+    REQUIRE(engine::hooks::write_synthetic_lora_gguf(c3_lora, c3ls).ok());
+
+    std::vector<engine::hooks::LoraCliSpec> startup_loras{
+        engine::hooks::LoraCliSpec{"muse_style", muse_lora, 0.8f},
+    };
+
+    auto init_lora_hook = std::make_shared<engine::hooks::LoraHook>();
+    REQUIRE(init_lora_hook->registry().load_from_gguf(muse_lora, "muse_style", 0.8f, nullptr, "muse-glimmer").ok());
+
+    std::atomic<int> loader_invocations{0};
+
+    CpuServerStartOptions opts{};
+    opts.model_path            = muse_gguf.string();
+    opts.lora_hook             = init_lora_hook;
+    opts.default_lora_adapters = {engine::hooks::ActiveLoraRef{"muse_style", 0.8f, false}};
+    opts.model_preflight       = [startup_loras, models_dir](const ModelLoadSpec& spec) -> core::Status {
+        auto pre = preflight_model_load_spec(spec, startup_loras, models_dir, /*emit_cleared_warnings=*/false);
+        return pre.ok() ? core::Status::Ok() : pre.status();
+    };
+    opts.model_loader = [startup_loras, models_dir, &loader_invocations](
+                            const ModelLoadSpec& spec) -> core::Result<LoadedModelBundle> {
+        loader_invocations.fetch_add(1, std::memory_order_relaxed);
+        auto pre = preflight_model_load_spec(spec, startup_loras, models_dir, /*emit_cleared_warnings=*/true);
+        if (!pre.ok()) {
+            return pre.status();
+        }
+        auto gguf = core::read_gguf_file(std::filesystem::path(spec.model_path));
+        if (!gguf.ok()) {
+            return gguf.status();
+        }
+        std::string arch = "muse-glimmer";
+        if (const auto* kv = gguf.value().find_kv("general.architecture"); kv != nullptr) {
+            arch = std::string(kv->as_string().value_or("muse-glimmer"));
+        }
+        auto tok  = make_cpu_server_tokenizer();
+        auto tmpl = ChatTemplateEngine::create("", "<|begin_of_text|>", "<|end_of_text|>");
+        REQUIRE(tmpl.ok());
+        auto runner = std::make_unique<MockModelRunner>(
+            static_cast<uint32_t>(tok.vocab_size()), 2048u, tok.eos_token_id());
+        const std::string tag = (arch == "nemotron_h_moe") ? "Cascade3-Swapped" : "Muse-Swapped";
+        runner->set_model_identity(tag, arch);
+        runner->set_scripted_tokens(encode_script("swapped_ok<|end_of_text|>"));
+
+        std::shared_ptr<engine::hooks::LoraHook> lh;
+        if (!pre.value().effective_loras.empty()) {
+            lh = std::make_shared<engine::hooks::LoraHook>();
+            for (const auto& ls : pre.value().effective_loras) {
+                if (auto lst = lh->registry().load_from_gguf(ls.path, ls.id, ls.scale, nullptr, arch); !lst.ok()) {
+                    return lst;
+                }
+            }
+        }
+
+        LoadedModelBundle b{};
+        b.lora_hook     = std::move(lh);
+        b.runner        = std::move(runner);
+        b.tokenizer     = std::move(tok);
+        b.chat_template = std::move(tmpl.value());
+        b.model_id      = tag;
+        b.model_path    = spec.model_path;
+        b.load_options  = spec;
+        return b;
+    };
+
+    auto srv = start_cpu_server_opts("cat4_r5_h1_srv", opts);
+    srv->runner_raw->set_scripted_tokens(encode_script("still_alive<|end_of_text|>"));
+
+    httplib::Client cli("127.0.0.1", srv->port);
+    cli.set_connection_timeout(10);
+    cli.set_read_timeout(30);
+
+    auto assert_active_preserved = [&]() {
+        auto st = cli.Get("/api/models/status");
+        REQUIRE(st != nullptr);
+        CHECK(st->status == 200);
+        const auto sj = nlohmann::json::parse(st->body);
+        CHECK(sj["state"] == "loaded");
+        CHECK(sj["model_loaded"] == true);
+        CHECK(sj["model_id"] == "Mock-Muse-CPU");
+        CHECK(loader_invocations.load() == 0);
+    };
+
+    // (a) UNC paths rejected with HTTP 400 BEFORE touching filesystem or unloading active model!
+    {
+        for (const std::string& unc : std::vector<std::string>{
+                 R"(\\attacker\share\evil.gguf)",
+                 "//attacker/share/evil.gguf",
+                 R"(\\?\UNC\attacker\share\evil.gguf)",
+                 R"(\\.\pipe\evil)",
+             }) {
+            auto r = cli.Post("/api/models/load", nlohmann::json{{"model", unc}}.dump(), "application/json");
+            REQUIRE(r != nullptr);
+            CHECK(r->status == 400);
+            assert_active_preserved();
+        }
+    }
+
+    // (b) Nonexistent / directory / outside --models-dir / corrupt / unsupported-arch fail preflight AND keep active model loaded!
+    {
+        auto r_miss = cli.Post("/api/models/load", nlohmann::json{{"model", (models_dir / "missing.gguf").string()}}.dump(), "application/json");
+        REQUIRE(r_miss != nullptr);
+        CHECK(r_miss->status == 404);
+        CHECK(r_miss->body.find("prior_model_state=retained") != std::string::npos);
+        assert_active_preserved();
+
+        auto r_dir = cli.Post("/api/models/load", nlohmann::json{{"model", models_dir.string()}}.dump(), "application/json");
+        REQUIRE(r_dir != nullptr);
+        CHECK(r_dir->status == 400);
+        assert_active_preserved();
+
+        auto r_esc = cli.Post("/api/models/load", nlohmann::json{{"model", outside_g.string()}}.dump(), "application/json");
+        REQUIRE(r_esc != nullptr);
+        CHECK(r_esc->status == 403);
+        assert_active_preserved();
+
+        auto r_cor = cli.Post("/api/models/load", nlohmann::json{{"model", corrupt_g.string()}}.dump(), "application/json");
+        REQUIRE(r_cor != nullptr);
+        CHECK(r_cor->status == 400);
+        assert_active_preserved();
+
+        auto r_arch = cli.Post("/api/models/load", nlohmann::json{{"model", bad_arch_g.string()}}.dump(), "application/json");
+        REQUIRE(r_arch != nullptr);
+        CHECK(r_arch->status == 400);
+        assert_active_preserved();
+
+        // Corrupt auxiliary draft_model / mmproj / loop_adapter also fail preflight cleanly
+        auto r_aux = cli.Post("/api/models/load", nlohmann::json{{"model", muse_gguf.string()}, {"draft_model", corrupt_g.string()}}.dump(), "application/json");
+        REQUIRE(r_aux != nullptr);
+        CHECK(r_aux->status == 400);
+        assert_active_preserved();
+
+        // Explicit incompatible LoRA (Cascade-3 LoRA targeting Muse) or non-LoRA GGUF fails preflight WITHOUT unloading active model!
+        auto r_bad_lora = cli.Post(
+            "/api/models/load",
+            nlohmann::json{
+                {"model", muse_gguf.string()},
+                {"lora", nlohmann::json::array({nlohmann::json{{"id", "c3_style"}, {"path", c3_lora.string()}}})},
+            }.dump(),
+            "application/json");
+        REQUIRE(r_bad_lora != nullptr);
+        CHECK(r_bad_lora->status == 400);
+        assert_active_preserved();
+
+        auto r_non_lora = cli.Post(
+            "/api/models/load",
+            nlohmann::json{
+                {"model", muse_gguf.string()},
+                {"lora", nlohmann::json::array({nlohmann::json{{"id", "bad"}, {"path", bad_lora_g.string()}}})},
+            }.dump(),
+            "application/json");
+        REQUIRE(r_non_lora != nullptr);
+        CHECK(r_non_lora->status == 400);
+        assert_active_preserved();
+
+        // Active model still serves inference with 0 downtime!
+        auto inf = cli.Post("/v1/completions", R"({"prompt":"ping","max_tokens":32})", "application/json");
+        REQUIRE(inf != nullptr);
+        CHECK(inf->status == 200);
+        CHECK(nlohmann::json::parse(inf->body)["choices"][0]["text"] == "still_alive");
+    }
+
+    // (c) Cross-arch hot-swap (muse-glimmer -> nemotron_h_moe) WITHOUT explicit lora clears incompatible startup LoRA cleanly!
+    {
+        core::ScopedDiagnosticCapture cap;
+        auto r_swap = cli.Post("/api/models/load", nlohmann::json{{"model", c3_gguf.string()}}.dump(), "application/json");
+        REQUIRE(r_swap != nullptr);
+        CHECK(r_swap->status == 200);
+        const auto sj = nlohmann::json::parse(r_swap->body);
+        CHECK(sj["state"] == "loaded");
+        CHECK(sj["model_id"] == "Cascade3-Swapped");
+        CHECK(sj["architecture"] == "nemotron_h_moe");
+        CHECK(srv->scheduler->registered_lora_ids().empty());
+
+        bool saw_clear_warn = false;
+        for (const auto& line : cap.lines()) {
+            if (line.find("[valinor-server] WARN [lora]") != std::string::npos &&
+                line.find("muse_style") != std::string::npos) {
+                saw_clear_warn = true;
+            }
+        }
+        CHECK(saw_clear_warn);
+
+        // Post-swap inference without explicit 'lora' MUST succeed (stale default_lora_adapters was pruned)!
+        auto inf2 = cli.Post("/v1/completions", R"({"prompt":"after swap","max_tokens":32})", "application/json");
+        REQUIRE(inf2 != nullptr);
+        CHECK(inf2->status == 200);
+        CHECK(nlohmann::json::parse(inf2->body)["choices"][0]["text"] == "swapped_ok");
+    }
+
+    // (d) Explicit lora_adapters attaches matching Cascade-3 LoRA, and explicit lora: [] clears it!
+    {
+        auto r_attach = cli.Post(
+            "/api/models/load",
+            nlohmann::json{
+                {"model", c3_gguf.string()},
+                {"lora_adapters", nlohmann::json::array({nlohmann::json{{"id", "c3_style"}, {"path", c3_lora.string()}, {"scale", 0.5}}})},
+            }.dump(),
+            "application/json");
+        REQUIRE(r_attach != nullptr);
+        CHECK(r_attach->status == 200);
+        CHECK(srv->scheduler->registered_lora_ids() == std::vector<std::string>{"c3_style"});
+
+        auto r_clear = cli.Post(
+            "/api/models/load",
+            nlohmann::json{{"model", c3_gguf.string()}, {"lora", nlohmann::json::array()}}.dump(),
+            "application/json");
+        REQUIRE(r_clear != nullptr);
+        CHECK(r_clear->status == 200);
+        CHECK(srv->scheduler->registered_lora_ids().empty());
+    }
+
+    std::filesystem::remove_all(root_dir, ec);
+}
+
+TEST_CASE("CAT4-R5-M1 & CAT4-R5-L1/L2: /metrics Auth, Restricted /api & /metrics CORS, Monitor Security Headers & Safe UTF-8 Serialization") {
+    // 1. Open server: /api/*, /metrics, /dev/* MUST NOT emit ACAO: * to non-loopback Origin!
+    {
+        CpuServerStartOptions opts{};
+        opts.dev_reconfigure_enabled = true;
+        auto srv = start_cpu_server_opts("cat4_r5_m1_cors_open", opts);
+        httplib::Client cli("127.0.0.1", srv->port);
+
+        const httplib::Headers evil_h{{"Origin", "https://evil.example"}};
+        const httplib::Headers loop_h{{"Origin", "http://127.0.0.1:18480"}};
+        const httplib::Headers same_h{
+            {"Origin", "http://127.0.0.1:" + std::to_string(srv->port)},
+            {"Host", "127.0.0.1:" + std::to_string(srv->port)},
+        };
+
+        for (const char* path : {"/api/snapshot", "/api/models/status", "/api/requests",
+                                 "/api/summary", "/api/stats", "/api/health", "/api/settings",
+                                 "/metrics", "/dev/reconfigure"}) {
+            auto r_evil = cli.Get(path, evil_h);
+            REQUIRE(r_evil != nullptr);
+            CHECK_MESSAGE(r_evil->status == 200, "path=" << path);
+            CHECK_MESSAGE(r_evil->get_header_value("Access-Control-Allow-Origin").empty(), "path=" << path);
+
+            auto r_loop = cli.Get(path, loop_h);
+            REQUIRE(r_loop != nullptr);
+            CHECK(r_loop->status == 200);
+            CHECK(r_loop->get_header_value("Access-Control-Allow-Origin") == "http://127.0.0.1:18480");
+            CHECK(r_loop->get_header_value("Vary") == "Origin");
+        }
+
+        // Same-host LAN origin reflected on read-only /api/snapshot & /metrics
+        const httplib::Headers lan_same{
+            {"Origin", "http://192.168.1.50:9931"},
+            {"Host", "192.168.1.50:9931"},
+        };
+        auto r_lan = cli.Get("/api/snapshot", lan_same);
+        REQUIRE(r_lan != nullptr);
+        CHECK(r_lan->status == 200);
+        CHECK(r_lan->get_header_value("Access-Control-Allow-Origin") == "http://192.168.1.50:9931");
+
+        // /health remains open with ACAO: *
+        auto r_health = cli.Get("/health", evil_h);
+        REQUIRE(r_health != nullptr);
+        CHECK(r_health->status == 200);
+        CHECK(r_health->get_header_value("Access-Control-Allow-Origin") == "*");
+
+        // Monitor static UI emits X-Content-Type-Options: nosniff + Content-Security-Policy (CAT4-R5-L2)
+        // and updated chat.js fixes double-escaped <br> & CODEBLOCK placeholder handling (CAT4-R5-L1)
+        for (const char* ui_path : {"/", "/chat", "/chat.js", "/style.css"}) {
+            auto r_ui = cli.Get(ui_path);
+            REQUIRE(r_ui != nullptr);
+            CHECK(r_ui->status == 200);
+            CHECK(r_ui->get_header_value("X-Content-Type-Options") == "nosniff");
+            const std::string csp = r_ui->get_header_value("Content-Security-Policy");
+            CHECK(csp.find("default-src 'self'") != std::string::npos);
+            CHECK(csp.find("object-src 'none'") != std::string::npos);
+        }
+        auto r_chatjs = cli.Get("/chat.js");
+        REQUIRE(r_chatjs != nullptr);
+        CHECK(r_chatjs->body.find("para.map(formatWithBlocks).join('<br>')") != std::string::npos);
+        CHECK(r_chatjs->body.find("formatInline(para.join('<br>'))") == std::string::npos);
+
+        // /api/bench/run and /api/autotune/run failure remediation hints cite /run (not /start)
+        {
+            core::ScopedDiagnosticCapture cap;
+            srv->runner_raw->set_fail_prefill(true, core::ErrorCode::OutOfMemory);
+            REQUIRE(cli.Post("/api/bench/run", R"({"scale":"toy"})", "application/json")->status == 202);
+            for (int i = 0; i < 100; ++i) {
+                auto st = nlohmann::json::parse(cli.Get("/api/bench/status")->body);
+                if (st["status"] == "failed" || st["status"] == "completed") break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            REQUIRE(cli.Post("/api/autotune/run", R"({"quick":true})", "application/json")->status == 202);
+            for (int i = 0; i < 100; ++i) {
+                auto st = nlohmann::json::parse(cli.Get("/api/autotune/status")->body);
+                if (st["status"] == "failed" || st["status"] == "completed") break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            bool saw_bench_run = false, saw_auto_run = false;
+            for (const auto& line : cap.lines()) {
+                if (line.find("POST /api/bench/run") != std::string::npos) saw_bench_run = true;
+                if (line.find("POST /api/autotune/run") != std::string::npos) saw_auto_run = true;
+                CHECK(line.find("/api/bench/start") == std::string::npos);
+                CHECK(line.find("/api/autotune/start") == std::string::npos);
+            }
+            CHECK(saw_bench_run);
+            CHECK(saw_auto_run);
+        }
+    }
+
+    // 2. Auth-enabled server: GET /metrics returns 401 without key and 200 with valid key
+    {
+        CpuServerStartOptions opts{};
+        opts.initial_key_file_content = "sk-metrics-key # ops\n";
+        auto srv = start_cpu_server_opts("cat4_r5_m1_metrics_auth", opts);
+        httplib::Client cli("127.0.0.1", srv->port);
+
+        CHECK(cli.Get("/health")->status == 200);
+        CHECK(cli.Get("/metrics")->status == 401);
+        CHECK(cli.Get("/metrics", httplib::Headers{{"Authorization", "Bearer sk-wrong"}})->status == 401);
+        auto ok_m = cli.Get("/metrics", httplib::Headers{{"Authorization", "Bearer sk-metrics-key"}});
+        REQUIRE(ok_m != nullptr);
+        CHECK(ok_m->status == 200);
+        CHECK(ok_m->body.find("valinor:engine_info") != std::string::npos);
+    }
+
+    // 3. MonitorStore invalid UTF-8 bytes serialize safely to disk without throwing (CAT4-R5-L2)
+    {
+        const auto mdir = make_temp_dir("cat4_r5_l2_monitor_utf8");
+        MonitorStoreConfig mcfg{};
+        mcfg.data_dir = mdir;
+        MonitorStore store(std::move(mcfg));
+
+        CompletedRequestRecord rec{};
+        rec.t_start        = 100.0;
+        rec.t_end          = 101.0;
+        rec.model          = std::string("bad\xFF\xFEmodel");
+        rec.api_key_name   = std::string("key\x80name");
+        rec.client.ip      = "127.0.0.1";
+        rec.client.site    = std::string("site\xC0");
+        rec.client.country = std::string("U\xFE");
+        REQUIRE_NOTHROW(store.record_request(std::move(rec)));
+
+        nlohmann::json bad_settings{{"disk_path", std::string("/tmp/ok")}};
+        auto upd = store.update_settings(bad_settings, ServerMetricsSnapshot{});
+        CHECK(upd.ok());
+
+        std::error_code ec;
+        std::filesystem::remove_all(mdir, ec);
+    }
+}
+
+TEST_CASE("CAT2-R5-M1 & CAT5-R5-L1: Decode-Aware Interleave dec_ms>=0.5 EMA & prefilled_tokens>=16 Adaptation") {
+    struct StepFakeClock final : public core::IClock {
+        std::atomic<int64_t> steady{1'000'000'000LL};
+        std::atomic<int64_t> epoch{1'773'000'000'000'000'000LL};
+        int64_t steady_ns() const override { return steady.load(std::memory_order_acquire); }
+        int64_t system_epoch_ns() const override { return epoch.load(std::memory_order_acquire); }
+        void advance_ms(int64_t ms) {
+            steady.fetch_add(ms * 1'000'000LL, std::memory_order_acq_rel);
+            epoch.fetch_add(ms * 1'000'000LL, std::memory_order_acq_rel);
+        }
+    };
+
+    class TimedInterleaveRunner final : public engine::IModelRunner {
+    public:
+        TimedInterleaveRunner(std::unique_ptr<MockModelRunner> inner, StepFakeClock* clk)
+            : inner_(std::move(inner)), clk_(clk) {}
+
+        core::Status load(const engine::EngineLoadConfig& cfg) override { return inner_->load(cfg); }
+
+        core::Result<engine::StepOutput> prefill(const engine::ForwardRequest& req) override {
+            clk_->advance_ms(5);
+            return inner_->prefill(req);
+        }
+        core::Result<engine::PrefillSliceOutput> prefill_slice(const engine::PrefillSliceRequest& req) override {
+            auto r = inner_->prefill_slice(req);
+            if (r.ok()) {
+                const uint32_t prefilled = r.value().prefilled_tokens;
+                // Simulate 46 ms for >=100 tok full prompt slices (overshoots 38 ms budget at 50 ms deadline),
+                // and 28 ms for <=80 tok adapted slices (fits inside budget).
+                clk_->advance_ms(prefilled >= 100u ? 46 : 28);
+                std::lock_guard<std::mutex> lk(mu_);
+                recorded_slices_.push_back({req.max_slice_tokens, prefilled});
+            }
+            return r;
+        }
+        core::Result<engine::StepOutput> decode_step(const engine::ForwardRequest& req) override {
+            clk_->advance_ms(9);
+            decode_calls_.fetch_add(1u, std::memory_order_relaxed);
+            return inner_->decode_step(req);
+        }
+        core::Result<engine::BatchDecodeOutput> decode_batch(const engine::BatchDecodeRequest& req) override {
+            clk_->advance_ms(9);
+            decode_calls_.fetch_add(1u, std::memory_order_relaxed);
+            return inner_->decode_batch(req);
+        }
+        core::Result<engine::StepOutput> verify_tree(
+            uint32_t seq_id, const engine::DraftTree& tree, const engine::SamplingConfig& s, bool capture_taps = false) override {
+            return inner_->verify_tree(seq_id, tree, s, capture_taps);
+        }
+        core::Result<std::vector<float>> get_last_logits_f32() const override {
+            return inner_->get_last_logits_f32();
+        }
+        void reset_graphs() noexcept override { inner_->reset_graphs(); }
+        void clear_kv() noexcept override { inner_->clear_kv(); }
+        void free_seq(uint32_t seq_id) noexcept override { inner_->free_seq(seq_id); }
+        void set_graphs_enabled(bool enabled) noexcept override { inner_->set_graphs_enabled(enabled); }
+        const engine::ModelSpec& spec() const noexcept override { return inner_->spec(); }
+        engine::RunnerTelemetry telemetry() const noexcept override { return inner_->telemetry(); }
+
+        std::vector<std::pair<uint32_t, uint32_t>> recorded_slices() const {
+            std::lock_guard<std::mutex> lk(mu_);
+            return recorded_slices_;
+        }
+        uint64_t decode_calls() const noexcept { return decode_calls_.load(std::memory_order_acquire); }
+
+    private:
+        std::unique_ptr<MockModelRunner>           inner_;
+        StepFakeClock*                             clk_ = nullptr;
+        mutable std::mutex                         mu_;
+        std::vector<std::pair<uint32_t, uint32_t>> recorded_slices_;
+        std::atomic<uint64_t>                      decode_calls_{0u};
+    };
+
+    StepFakeClock clk;
+    auto tok  = make_cpu_server_tokenizer();
+    auto tmpl = ChatTemplateEngine::create("", "<|begin_of_text|>", "<|end_of_text|>");
+    REQUIRE(tmpl.ok());
+
+    auto mock_inner = std::make_unique<MockModelRunner>(
+        static_cast<uint32_t>(tok.vocab_size()), 2048u, tok.eos_token_id());
+    // Long decode stream so slot 0 stays decoding across multiple interleaved arrivals
+    std::vector<int32_t> long_dec(48u, static_cast<int32_t>('a'));
+    long_dec.push_back(tok.eos_token_id());
+    mock_inner->set_scripted_tokens(long_dec);
+    mock_inner->set_step_delay_ms(2u);
+
+    auto timed = std::make_unique<TimedInterleaveRunner>(std::move(mock_inner), &clk);
+    auto* timed_raw = timed.get();
+
+    RuntimeConfigStore runtime_store;
+    {
+        RuntimeConfigSnapshot rc{};
+        rc.decode_deadline_ms  = 50u;
+        rc.enable_prompt_cache = false;
+        runtime_store.reset(rc);
+    }
+
+    SchedulerConfig scfg{};
+    scfg.model_id                 = "Timed-Interleave-CPU";
+    scfg.num_slots                = 4u;
+    scfg.interleave_prefill_chunk = 128u;
+    scfg.enable_grammar_cache     = false;
+    scfg.enable_prompt_cache      = false;
+    scfg.idle_park_delay_ms       = 0u;
+
+    ServerScheduler sched(
+        scfg,
+        std::move(timed),
+        nullptr,
+        std::move(tok),
+        std::move(tmpl.value()),
+        &runtime_store,
+        &clk);
+    sched.start();
+
+    // 1. Start slot 0 decoding first and wait until >= 3 decode steps execute (>=0.5 ms each -> initializes
+    //    AND updates ema_decode_step_ms_ via both `<= 0.0` and `0.7*ema + 0.3*dec_ms` branches!).
+    InferenceRequest dec_req{};
+    dec_req.protocol          = ApiProtocol::OpenAiCompletions;
+    dec_req.is_chat           = false;
+    dec_req.raw_prompt_tokens = std::vector<int32_t>(16u, static_cast<int32_t>('a'));
+    dec_req.max_tokens        = 40u;
+    dec_req.cache_prompt      = false;
+    auto h_dec = sched.submit(dec_req);
+
+    for (int i = 0; i < 200 && timed_raw->decode_calls() < 3u; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(timed_raw->decode_calls() >= 3u);
+
+    // 2. Submit a 120-token prompt (< 128 cold-start chunk!) while slot 0 is actively decoding:
+    //    Cold-start with fast decode (9 ms <= 0.35*50) picks slice_tokens=128; 120 tok prefills in 46 ms
+    //    and MUST update ema_interleave_slice_ms_ (prefilled_tokens=120 >= 16)!
+    InferenceRequest p1{};
+    p1.protocol          = ApiProtocol::OpenAiCompletions;
+    p1.is_chat           = false;
+    p1.raw_prompt_tokens = std::vector<int32_t>(120u, static_cast<int32_t>('b'));
+    p1.max_tokens        = 4u;
+    p1.cache_prompt      = false;
+    auto h_p1 = sched.submit(p1);
+    REQUIRE(h_p1.wait_for_result().ok());
+
+    // 3. Submit a second 124-token prompt and a third 124-token prompt while slot 0 is still decoding:
+    //    Adapted slice MUST shrink strictly below 128 (<= 96, namely 80 tokens!) so it slices instead
+    //    of doing another 46 ms full-prompt overshoot!
+    InferenceRequest p2 = p1;
+    p2.raw_prompt_tokens = std::vector<int32_t>(124u, static_cast<int32_t>('c'));
+    auto h_p2 = sched.submit(p2);
+    REQUIRE(h_p2.wait_for_result().ok());
+
+    InferenceRequest p3 = p1;
+    p3.raw_prompt_tokens = std::vector<int32_t>(124u, static_cast<int32_t>('d'));
+    auto h_p3 = sched.submit(p3);
+    REQUIRE(h_p3.wait_for_result().ok());
+
+    REQUIRE(h_dec.wait_for_result().ok());
+    sched.stop();
+
+    const auto slices = timed_raw->recorded_slices();
+    bool saw_128_with_120_prefill = false;
+    bool saw_adapted_shrunk_slice = false;
+    for (const auto& [max_slice, prefilled] : slices) {
+        if (max_slice == 128u && prefilled == 120u) {
+            saw_128_with_120_prefill = true;
+        }
+        if (saw_128_with_120_prefill && max_slice > 0u && max_slice < 128u) {
+            saw_adapted_shrunk_slice = true;
+        }
+    }
+    CHECK(saw_128_with_120_prefill);
+    CHECK(saw_adapted_shrunk_slice);
 }

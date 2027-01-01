@@ -1,6 +1,8 @@
 #include "valinor/server/protocol.hpp"
 
 #include "valinor/core/diagnostics.hpp"
+#include "valinor/core/gguf.hpp"
+#include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/vision/image_preprocess.hpp"
 
 #include <algorithm>
@@ -10,6 +12,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <unordered_set>
 
 namespace valinor::server {
 
@@ -531,14 +534,20 @@ std::shared_ptr<const ToolParamSchemaMap> extract_tool_param_schemas(
             continue;
         }
         const std::string& fn_name = (*fn_obj)["name"].get_ref<const std::string&>();
-        if (fn_name.empty() || !fn_obj->contains("parameters") || !(*fn_obj)["parameters"].is_object()) {
+        if (fn_name.empty()) {
+            continue;
+        }
+        // CAT4-R5-M3: Always register every valid declared tool name (even 0-arg tools lacking
+        // `parameters` or `properties`) so declared-tool gating accepts `<function=get_time></function>`
+        // without weakening the prose guard!
+        auto& pmap = (*schemas)[fn_name];
+        if (!fn_obj->contains("parameters") || !(*fn_obj)["parameters"].is_object()) {
             continue;
         }
         const auto& params = (*fn_obj)["parameters"];
         if (!params.contains("properties") || !params["properties"].is_object()) {
             continue;
         }
-        auto& pmap = (*schemas)[fn_name];
         for (auto it = params["properties"].begin(); it != params["properties"].end(); ++it) {
             const uint8_t mask = extract_param_type_mask(it.value());
             if (mask != kToolParamTypeAny) {
@@ -639,17 +648,35 @@ core::Result<InferenceRequest> parse_openai_chat_request(
     apply_default_sampling(req, defaults);
 
     nlohmann::ordered_json norm_msgs = nlohmann::ordered_json::array();
-    for (const auto& m : body["messages"]) {
+    for (size_t mi = 0u; mi < body["messages"].size(); ++mi) {
+        const auto& m = body["messages"][mi];
         if (!m.is_object()) {
-            norm_msgs.push_back(to_ordered(m));
-            continue;
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "messages[" + std::to_string(mi) + "] must be a JSON object");
+        }
+        if (!m.contains("role") || !m["role"].is_string() ||
+            m["role"].get_ref<const std::string&>().empty()) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "messages[" + std::to_string(mi) + "].role must be a non-empty string");
         }
         nlohmann::ordered_json om = to_ordered(m);
         if (m.contains("content") && m["content"].is_array()) {
             nlohmann::ordered_json norm_parts = nlohmann::ordered_json::array();
-            for (const auto& part : m["content"]) {
+            for (size_t pi = 0u; pi < m["content"].size(); ++pi) {
+                const auto& part = m["content"][pi];
                 if (!part.is_object()) {
-                    continue;
+                    return core::Status::Error(
+                        core::ErrorCode::InvalidArgument,
+                        "messages[" + std::to_string(mi) + "].content[" + std::to_string(pi) +
+                            "] must be a JSON object");
+                }
+                if (part.contains("type") && !part["type"].is_string()) {
+                    return core::Status::Error(
+                        core::ErrorCode::InvalidArgument,
+                        "messages[" + std::to_string(mi) + "].content[" + std::to_string(pi) +
+                            "].type must be a string");
                 }
                 const std::string ptype = string_or_default(part, "type", "");
                 if (ptype == "image_url" || ptype == "input_image" || ptype == "image") {
@@ -1437,6 +1464,359 @@ std::string format_openai_chat_chunk(
     return format_sse_data(j);
 }
 
+core::Status validate_local_gguf_path_syntax(
+    std::string_view raw_path,
+    std::string_view field_name) {
+    if (raw_path.empty()) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            std::string(field_name) + " path is required");
+    }
+    if (raw_path.find('\0') != std::string_view::npos) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            std::string(field_name) + " path must not contain NUL bytes");
+    }
+    const bool starts_unc_or_dev =
+        raw_path.size() >= 2u &&
+        (raw_path[0] == '\\' || raw_path[0] == '/') &&
+        (raw_path[1] == '\\' || raw_path[1] == '/');
+    if (starts_unc_or_dev) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            std::string(field_name) + " UNC/network/device paths are rejected");
+    }
+    return core::Status::Ok();
+}
+
+core::Status validate_local_gguf_path(
+    std::string_view raw_path,
+    const std::filesystem::path& allowed_root,
+    std::string_view field_name) {
+    if (auto st = validate_local_gguf_path_syntax(raw_path, field_name); !st.ok()) {
+        return st;
+    }
+
+    const std::filesystem::path target_path(raw_path);
+    if (!allowed_root.empty()) {
+        std::error_code rec;
+        const auto root_st = std::filesystem::status(allowed_root, rec);
+        if (rec || !std::filesystem::is_directory(root_st)) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "configured --models-dir is not an accessible directory");
+        }
+        const auto canon_root = std::filesystem::canonical(allowed_root, rec);
+        if (rec) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "failed canonicalizing configured --models-dir");
+        }
+
+        std::error_code pec;
+        const bool exists_now = std::filesystem::exists(target_path, pec);
+        pec.clear();
+        const auto canon_target = exists_now
+                                      ? std::filesystem::canonical(target_path, pec)
+                                      : std::filesystem::weakly_canonical(target_path, pec);
+        if (pec) {
+            return core::Status::Error(
+                core::ErrorCode::PermissionDenied,
+                std::string(field_name) + " path could not be resolved within --models-dir");
+        }
+        const auto rel = canon_target.lexically_relative(canon_root);
+        const bool escapes = rel.empty() || rel.is_absolute() ||
+                             (*rel.begin() == "..");
+        if (escapes) {
+            return core::Status::Error(
+                core::ErrorCode::PermissionDenied,
+                std::string(field_name) + " path escapes configured --models-dir root");
+        }
+    }
+
+    std::error_code ec;
+    const auto st = std::filesystem::status(target_path, ec);
+    if (ec || !std::filesystem::exists(st)) {
+        return core::Status::Error(
+            core::ErrorCode::NotFound,
+            std::string(field_name) + " file not found: " + std::string(raw_path));
+    }
+    if (!std::filesystem::is_regular_file(st)) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            std::string(field_name) + " path must be a regular file: " + std::string(raw_path));
+    }
+    return core::Status::Ok();
+}
+
+namespace {
+
+std::string to_lower_ascii_str(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size());
+    for (unsigned char c : sv) {
+        out.push_back(static_cast<char>(std::tolower(c)));
+    }
+    return out;
+}
+
+} // namespace
+
+core::Result<HotSwapLoraResolution> preflight_model_load_spec(
+    const ModelLoadSpec& spec,
+    std::span<const engine::hooks::LoraCliSpec> startup_loras,
+    const std::filesystem::path& allowed_models_dir,
+    bool emit_cleared_warnings) {
+    if (auto st = validate_local_gguf_path(spec.model_path, allowed_models_dir, "model"); !st.ok()) {
+        return st;
+    }
+    if (!spec.draft_model_path.empty()) {
+        if (auto st = validate_local_gguf_path(spec.draft_model_path, allowed_models_dir, "draft_model"); !st.ok()) {
+            return st;
+        }
+    }
+    if (!spec.mmproj_path.empty()) {
+        if (auto st = validate_local_gguf_path(spec.mmproj_path, allowed_models_dir, "mmproj"); !st.ok()) {
+            return st;
+        }
+    }
+    if (!spec.loop_adapter_path.empty()) {
+        if (auto st = validate_local_gguf_path(spec.loop_adapter_path, allowed_models_dir, "loop_adapter"); !st.ok()) {
+            return st;
+        }
+    }
+
+    const core::GgufReadOptions hdr_opts{
+        /*skip_large_arrays=*/true,
+        /*large_array_threshold=*/1024u,
+        /*validate_tensor_bounds=*/true,
+    };
+
+    auto model_gguf = core::read_gguf_file(std::filesystem::path(spec.model_path), hdr_opts);
+    if (!model_gguf.ok()) {
+        return model_gguf.status();
+    }
+    std::string target_arch;
+    if (const auto* kv = model_gguf.value().find_kv("general.architecture"); kv != nullptr) {
+        target_arch = std::string(kv->as_string().value_or(""));
+    }
+    if (!engine::ModelRegistry::global().has_architecture(target_arch)) {
+        return engine::ModelRegistry::global().create_for_architecture(target_arch).status();
+    }
+
+    for (const auto& [aux_path, aux_name] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
+             {spec.draft_model_path, "draft_model"},
+             {spec.mmproj_path, "mmproj"},
+             {spec.loop_adapter_path, "loop_adapter"},
+         }) {
+        if (aux_path.empty()) {
+            continue;
+        }
+        auto aux_gguf = core::read_gguf_file(std::filesystem::path(aux_path), hdr_opts);
+        if (!aux_gguf.ok()) {
+            return core::Status::Error(
+                aux_gguf.error_code(),
+                std::string(aux_name) + " GGUF preflight failed: " + aux_gguf.status().message);
+        }
+    }
+
+    HotSwapLoraResolution out{};
+    if (spec.lora_override) {
+        for (const auto& ls : spec.lora_adapters) {
+            if (auto st = validate_local_gguf_path(ls.path.string(), allowed_models_dir, "lora"); !st.ok()) {
+                return st;
+            }
+            auto lora_gguf = core::read_gguf_file(ls.path, hdr_opts);
+            if (!lora_gguf.ok()) {
+                return lora_gguf.status();
+            }
+            engine::hooks::LoraAdapterSpec aspec{};
+            aspec.id   = ls.id;
+            aspec.path = ls.path;
+            if (const auto* akv = lora_gguf.value().find_kv("general.architecture"); akv != nullptr) {
+                aspec.architecture = std::string(akv->as_string().value_or(""));
+            }
+            if (auto ast = engine::hooks::validate_lora_adapter_arch(aspec, target_arch); !ast.ok()) {
+                return ast;
+            }
+            if (auto est = engine::hooks::estimate_lora_gguf_vram_bytes(ls.path); !est.ok()) {
+                return est.status();
+            }
+            out.effective_loras.push_back(ls);
+        }
+    } else {
+        const std::string target_arch_lc = to_lower_ascii_str(target_arch);
+        for (const auto& ls : startup_loras) {
+            if (auto st = validate_local_gguf_path(ls.path.string(), allowed_models_dir, "lora"); !st.ok()) {
+                return st;
+            }
+            auto lora_gguf = core::read_gguf_file(ls.path, hdr_opts);
+            if (!lora_gguf.ok()) {
+                return lora_gguf.status();
+            }
+            std::string adapter_arch;
+            if (const auto* akv = lora_gguf.value().find_kv("general.architecture"); akv != nullptr) {
+                adapter_arch = std::string(akv->as_string().value_or(""));
+            }
+            if (!adapter_arch.empty() && !target_arch_lc.empty() &&
+                to_lower_ascii_str(adapter_arch) != target_arch_lc) {
+                out.cleared_startup_lora_ids.push_back(ls.id);
+                if (emit_cleared_warnings) {
+                    (void)core::log_diag_warn(
+                        "server",
+                        "lora",
+                        "Cleared incompatible startup LoRA adapter during cross-architecture hot-swap",
+                        "adapter_id=" + ls.id + " adapter_arch=" + adapter_arch +
+                            " target_arch=" + target_arch + " path=" + ls.path.string(),
+                        "Pass an explicit 'lora' array in POST /api/models/load to attach LoRA adapters for '" +
+                            target_arch + "'.");
+                }
+                continue;
+            }
+            out.effective_loras.push_back(ls);
+        }
+    }
+
+    return out;
+}
+
+core::Result<ElasticKvBudgetPlan> plan_server_elastic_kv_under_budget(
+    const ElasticKvBudgetInput& in) {
+    using engine::kernels::KvDtype;
+
+    ElasticKvBudgetPlan out{};
+    out.resolved_kv_k = in.kv_k_dtype;
+    out.resolved_kv_v = in.kv_v_dtype;
+
+    const bool can_promote_k = (!in.has_explicit_kv_k && in.kv_k_dtype == KvDtype::Q4);
+    const bool can_promote_v = (!in.has_explicit_kv_v && in.kv_v_dtype == KvDtype::Q4);
+
+    // Explicit Q4 on K or V with --elastic-kv is always invalid (propagate make_elastic_kv_config error).
+    if ((in.has_explicit_kv_k && in.kv_k_dtype == KvDtype::Q4) ||
+        (in.has_explicit_kv_v && in.kv_v_dtype == KvDtype::Q4)) {
+        auto ek_err = engine::kv::make_elastic_kv_config(
+            in.kv_k_dtype, in.kv_v_dtype, in.requested_near_tokens);
+        return ek_err.status();
+    }
+
+    if (!in.enforce_budget || in.rank0_kv_heads == 0u || in.head_dim == 0u || in.n_full_layers == 0u) {
+        const KvDtype eff_k = can_promote_k ? KvDtype::Q8 : in.kv_k_dtype;
+        const KvDtype eff_v = can_promote_v ? KvDtype::Q8 : in.kv_v_dtype;
+        auto ek = engine::kv::make_elastic_kv_config(eff_k, eff_v, in.requested_near_tokens);
+        if (!ek.ok()) {
+            return ek.status();
+        }
+        out.enable_elastic_kv = true;
+        out.resolved_kv_k     = eff_k;
+        out.resolved_kv_v     = eff_v;
+        out.elastic_cfg       = ek.value();
+        out.promoted_k        = (eff_k != in.kv_k_dtype);
+        out.promoted_v        = (eff_v != in.kv_v_dtype);
+        return out;
+    }
+
+    const uint32_t kBs   = engine::kernels::kKvBlockSize;
+    const uint32_t slots = std::max<uint32_t>(1u, in.max_parallel_slots);
+    const uint64_t total_full_blks =
+        static_cast<uint64_t>((in.max_ctx + kBs - 1u) / kBs) * static_cast<uint64_t>(slots);
+    const uint64_t swa_toks =
+        (in.swa_window > 0u)
+            ? (std::min<uint32_t>(in.max_ctx, in.swa_window) + in.max_prefill_chunk + kBs)
+            : 0u;
+    const uint64_t swa_blks =
+        (in.n_swa_layers > 0u && swa_toks > 0u)
+            ? (static_cast<uint64_t>((swa_toks + kBs - 1u) / kBs) * static_cast<uint64_t>(slots))
+            : 0u;
+
+    auto block_bytes = [&](KvDtype kdt, KvDtype vdt) -> uint64_t {
+        return engine::kernels::kv_block_bytes(kdt, in.rank0_kv_heads, in.head_dim) +
+               engine::kernels::kv_block_bytes(vdt, in.rank0_kv_heads, in.head_dim);
+    };
+
+    const uint64_t base_blk_b = block_bytes(in.kv_k_dtype, in.kv_v_dtype);
+    const uint64_t baseline_kv_bytes =
+        (static_cast<uint64_t>(in.n_full_layers) * total_full_blks +
+         static_cast<uint64_t>(in.n_swa_layers) * swa_blks) *
+        base_blk_b;
+    // Allow using at most 25% extra from verified spare VRAM above safety margin (0 on tight GPUs),
+    // preventing silent +50% KV VRAM jumps over Autopilot's plan!
+    const uint64_t bounded_spare   = std::min<uint64_t>(in.spare_vram_bytes, baseline_kv_bytes / 4u);
+    const uint64_t budget_kv_bytes = baseline_kv_bytes + bounded_spare;
+
+    out.baseline_kv_bytes = baseline_kv_bytes;
+    out.budget_kv_bytes   = budget_kv_bytes;
+
+    struct DtypeCand {
+        KvDtype k;
+        KvDtype v;
+    };
+    std::vector<DtypeCand> cands;
+    cands.push_back(DtypeCand{
+        can_promote_k ? KvDtype::Q8 : in.kv_k_dtype,
+        can_promote_v ? KvDtype::Q8 : in.kv_v_dtype,
+    });
+    if (can_promote_k || can_promote_v) {
+        cands.push_back(DtypeCand{
+            can_promote_k ? KvDtype::Q5 : in.kv_k_dtype,
+            can_promote_v ? KvDtype::Q5 : in.kv_v_dtype,
+        });
+    }
+
+    const uint32_t req_near = std::max<uint32_t>(kBs, (in.requested_near_tokens / kBs) * kBs);
+    const uint32_t min_near = std::min<uint32_t>(req_near, 64u);
+
+    for (const auto& cand : cands) {
+        uint32_t try_near = req_near;
+        while (try_near >= min_near) {
+            auto ek = engine::kv::make_elastic_kv_config(cand.k, cand.v, try_near);
+            if (!ek.ok()) {
+                break;
+            }
+            const auto eplan = engine::kv::plan_elastic_kv_pool_blocks(
+                ek.value(),
+                static_cast<uint32_t>(std::min<uint64_t>(total_full_blks, UINT32_MAX)),
+                in.max_ctx,
+                slots);
+            const uint64_t near_b = block_bytes(ek.value().near_k_dtype, ek.value().near_v_dtype);
+            const uint64_t far_b  = block_bytes(ek.value().far_k_dtype, ek.value().far_v_dtype);
+            const uint64_t total_elastic_b =
+                static_cast<uint64_t>(in.n_full_layers) *
+                    (static_cast<uint64_t>(eplan.near_full_blocks) * near_b +
+                     static_cast<uint64_t>(eplan.far_full_blocks) * far_b) +
+                static_cast<uint64_t>(in.n_swa_layers) * swa_blks * near_b;
+
+            if (total_elastic_b <= budget_kv_bytes) {
+                out.enable_elastic_kv  = true;
+                out.resolved_kv_k      = cand.k;
+                out.resolved_kv_v      = cand.v;
+                out.elastic_cfg        = ek.value();
+                out.elastic_kv_bytes   = total_elastic_b;
+                out.promoted_k         = (cand.k != in.kv_k_dtype);
+                out.promoted_v         = (cand.v != in.kv_v_dtype);
+                out.shrunk_near_window = (try_near < req_near);
+                return out;
+            }
+            if (try_near <= min_near) {
+                break;
+            }
+            const uint32_t half_aligned = ((try_near / 2u) / kBs) * kBs;
+            try_near = std::max<uint32_t>(min_near, half_aligned);
+            if (try_near == req_near) {
+                break;
+            }
+        }
+    }
+
+    // Cannot fit Elastic KV dual-tier pools within Autopilot's KV budget without overshooting VRAM:
+    // keep Autopilot's planned KV dtypes safely instead of jumping over budget.
+    out.enable_elastic_kv   = false;
+    out.bypassed_for_budget = true;
+    out.resolved_kv_k       = in.kv_k_dtype;
+    out.resolved_kv_v       = in.kv_v_dtype;
+    out.elastic_kv_bytes    = baseline_kv_bytes;
+    return out;
+}
+
 core::Result<ModelLoadSpec> parse_model_load_spec(const nlohmann::json& body) {
     if (!body.is_object()) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "model load body must be a JSON object");
@@ -1448,26 +1828,132 @@ core::Result<ModelLoadSpec> parse_model_load_spec(const nlohmann::json& body) {
         }
         spec.model_path = body["model"].get<std::string>();
     }
-    if (spec.model_path.empty()) {
-        return core::Status::Error(core::ErrorCode::InvalidArgument, "model path is required");
+    if (auto st = validate_local_gguf_path_syntax(spec.model_path, "model"); !st.ok()) {
+        return st;
     }
     if (body.contains("draft_model") && !body["draft_model"].is_null()) {
         if (!body["draft_model"].is_string()) {
             return core::Status::Error(core::ErrorCode::InvalidArgument, "draft_model must be a string path");
         }
         spec.draft_model_path = body["draft_model"].get<std::string>();
+        if (!spec.draft_model_path.empty()) {
+            if (auto st = validate_local_gguf_path_syntax(spec.draft_model_path, "draft_model"); !st.ok()) {
+                return st;
+            }
+        }
     }
     if (body.contains("mmproj") && !body["mmproj"].is_null()) {
         if (!body["mmproj"].is_string()) {
             return core::Status::Error(core::ErrorCode::InvalidArgument, "mmproj must be a string path");
         }
         spec.mmproj_path = body["mmproj"].get<std::string>();
+        if (!spec.mmproj_path.empty()) {
+            if (auto st = validate_local_gguf_path_syntax(spec.mmproj_path, "mmproj"); !st.ok()) {
+                return st;
+            }
+        }
     }
     if (body.contains("loop_adapter") && !body["loop_adapter"].is_null()) {
         if (!body["loop_adapter"].is_string()) {
             return core::Status::Error(core::ErrorCode::InvalidArgument, "loop_adapter must be a string path");
         }
         spec.loop_adapter_path = body["loop_adapter"].get<std::string>();
+        if (!spec.loop_adapter_path.empty()) {
+            if (auto st = validate_local_gguf_path_syntax(spec.loop_adapter_path, "loop_adapter"); !st.ok()) {
+                return st;
+            }
+        }
+    }
+
+    const bool has_lora_key          = body.contains("lora") && !body["lora"].is_null();
+    const bool has_lora_adapters_key = body.contains("lora_adapters") && !body["lora_adapters"].is_null();
+    if (has_lora_key && has_lora_adapters_key) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "specify either 'lora' or 'lora_adapters', not both");
+    }
+    if (has_lora_key || has_lora_adapters_key) {
+        const char* lkey = has_lora_adapters_key ? "lora_adapters" : "lora";
+        const auto& larr = body[lkey];
+        if (!larr.is_array()) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                std::string(lkey) + " must be a JSON array of LoRA specs");
+        }
+        spec.lora_override = true;
+        std::unordered_set<std::string> seen_ids;
+        spec.lora_adapters.reserve(larr.size());
+        for (size_t idx = 0u; idx < larr.size(); ++idx) {
+            const auto& elem = larr[idx];
+            engine::hooks::LoraCliSpec ls{};
+            if (elem.is_string()) {
+                const std::string raw = elem.get<std::string>();
+                if (raw.find('\0') != std::string::npos) {
+                    return core::Status::Error(
+                        core::ErrorCode::InvalidArgument,
+                        std::string(lkey) + "[" + std::to_string(idx) + "] must not contain NUL bytes");
+                }
+                auto parsed = engine::hooks::parse_lora_cli_spec(raw);
+                if (!parsed.ok()) {
+                    return parsed.status();
+                }
+                ls = std::move(parsed.value());
+                if (auto st = validate_local_gguf_path_syntax(ls.path.string(), lkey); !st.ok()) {
+                    return st;
+                }
+            } else if (elem.is_object()) {
+                if (!elem.contains("path") || !elem["path"].is_string()) {
+                    return core::Status::Error(
+                        core::ErrorCode::InvalidArgument,
+                        std::string(lkey) + "[" + std::to_string(idx) + "] requires string field 'path'");
+                }
+                const std::string pstr = elem["path"].get<std::string>();
+                if (auto st = validate_local_gguf_path_syntax(pstr, lkey); !st.ok()) {
+                    return st;
+                }
+                ls.path = std::filesystem::path(pstr);
+                if (elem.contains("id") && !elem["id"].is_null()) {
+                    if (!elem["id"].is_string() || elem["id"].get_ref<const std::string&>().empty()) {
+                        return core::Status::Error(
+                            core::ErrorCode::InvalidArgument,
+                            std::string(lkey) + "[" + std::to_string(idx) + "].id must be a non-empty string");
+                    }
+                    ls.id = elem["id"].get<std::string>();
+                } else {
+                    const std::string stem = ls.path.stem().string();
+                    if (stem.empty() || stem == "." || stem == "..") {
+                        return core::Status::Error(
+                            core::ErrorCode::InvalidArgument,
+                            std::string(lkey) + "[" + std::to_string(idx) + "] could not derive adapter id from path");
+                    }
+                    ls.id = stem;
+                }
+                if (elem.contains("scale") && !elem["scale"].is_null()) {
+                    if (!elem["scale"].is_number()) {
+                        return core::Status::Error(
+                            core::ErrorCode::InvalidArgument,
+                            std::string(lkey) + "[" + std::to_string(idx) + "].scale must be numeric");
+                    }
+                    const float sc = elem["scale"].get<float>();
+                    if (!std::isfinite(sc) || sc < 0.0f || sc > engine::hooks::kMaxLoraScale) {
+                        return core::Status::Error(
+                            core::ErrorCode::InvalidArgument,
+                            std::string(lkey) + "[" + std::to_string(idx) + "].scale must be finite in [0, 100]");
+                    }
+                    ls.scale = sc;
+                }
+            } else {
+                return core::Status::Error(
+                    core::ErrorCode::InvalidArgument,
+                    std::string(lkey) + "[" + std::to_string(idx) + "] must be a string or object");
+            }
+            if (!seen_ids.insert(ls.id).second) {
+                return core::Status::Error(
+                    core::ErrorCode::InvalidArgument,
+                    "duplicate LoRA adapter id '" + ls.id + "' in " + std::string(lkey));
+            }
+            spec.lora_adapters.push_back(std::move(ls));
+        }
     }
 
     auto read_opt_u32 = [&](const char* key, int64_t min_val, std::optional<uint32_t>& dst) -> core::Status {

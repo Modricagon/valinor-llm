@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
@@ -4230,7 +4231,13 @@ TEST_CASE("Cascade-3 XML tool calling: special-token detok, real GGUF Jinja roun
     REQUIRE(schemas != nullptr);
     CHECK(extract_tool_param_schemas(nlohmann::ordered_json::object()) == nullptr);
     CHECK(extract_tool_param_schemas(nlohmann::ordered_json::array()) == nullptr);
-    CHECK(extract_tool_param_schemas(nlohmann::ordered_json::array({{{"name", "no_props"}}})) == nullptr);
+    CHECK(extract_tool_param_schemas(nlohmann::ordered_json::array({{{"name", ""}}})) == nullptr);
+    {
+        const auto zero_arg = extract_tool_param_schemas(nlohmann::ordered_json::array({{{"name", "no_props"}}}));
+        REQUIRE(zero_arg != nullptr);
+        CHECK(zero_arg->count("no_props") == 1u);
+        CHECK(zero_arg->at("no_props").empty());
+    }
 
     auto run_parser_chunks = [](OutputParserConfig cfg, std::string_view text, size_t step) {
         StreamingOutputParser p(cfg);
@@ -5072,16 +5079,339 @@ TEST_CASE("M2 Audit Lane E (L1): protocol JSON wrong types in tool_choice.type &
             CHECK(r_def->value().chat_input.messages[0]["tool_calls"][0]["function"]["arguments"] == "{}");
         }
 
-        // Non-string optional fields (`model`, `reasoning_effort`, `role`, etc.) MUST NEVER throw!
+        // Non-string optional fields (`model`, `reasoning_effort`) fall back cleanly with valid messages
         {
             std::optional<core::Result<InferenceRequest>> r;
             REQUIRE_NOTHROW(r.emplace(parse_openai_chat_request({
                 {"model", 123},
                 {"reasoning_effort", nullptr},
-                {"messages", {{{"role", "user"}, {"content", nlohmann::json::array({{{"type", 99}, {"text", "hi"}}})}}}},
+                {"messages", {{{"role", "user"}, {"content", nlohmann::json::array({{{"type", "text"}, {"text", "hi"}}})}}}},
             }, defs, "fallback-m")));
             REQUIRE(r->ok());
             CHECK(r->value().model == "fallback-m");
         }
+
+        // CAT4-R5-M2 (L1 Residual): Non-string/empty messages[i].role, non-object messages/parts,
+        // and non-string content[j].type MUST return InvalidArgument (HTTP 400), NEVER throw or HTTP 500!
+        {
+            const std::vector<nlohmann::json> bad_chat_bodies = {
+                {{"messages", nlohmann::json::array({123})}},
+                {{"messages", nlohmann::json::array({{{"role", 123}, {"content", "hi"}}})}},
+                {{"messages", nlohmann::json::array({{{"role", nullptr}, {"content", "hi"}}})}},
+                {{"messages", nlohmann::json::array({{{"role", ""}, {"content", "hi"}}})}},
+                {{"messages", nlohmann::json::array({{{"content", "missing role"}}})}},
+                {{"messages", nlohmann::json::array({{{"role", "user"}, {"content", nlohmann::json::array({42})}}})}},
+                {{"messages", nlohmann::json::array({{{"role", "user"}, {"content", nlohmann::json::array({{{"type", 99}, {"text", "hi"}}})}}})}},
+                {{"messages", nlohmann::json::array({{{"role", "user"}, {"content", nlohmann::json::array({{{"type", nullptr}, {"text", "hi"}}})}}})}},
+            };
+            for (const auto& body : bad_chat_bodies) {
+                std::optional<core::Result<InferenceRequest>> r;
+                REQUIRE_NOTHROW(r.emplace(parse_openai_chat_request(body, defs, "m")));
+                CHECK_FALSE(r->ok());
+                CHECK(r->error_code() == core::ErrorCode::InvalidArgument);
+            }
+
+            // Direct ChatTemplateEngine::render() defense-in-depth (BOTH Jinja template AND ChatML fallback!)
+            auto jinja_eng = ChatTemplateEngine::create(
+                "{%- for m in messages %}{{ m.role }}: {{ m.content }}\n{%- endfor %}", "", "");
+            REQUIRE(jinja_eng.ok());
+            auto chatml_eng = ChatTemplateEngine::create("", "", "");
+            REQUIRE(chatml_eng.ok());
+
+            const std::vector<nlohmann::ordered_json> malformed_msgs = {
+                nlohmann::ordered_json::array({{{"role", 123}, {"content", "hi"}}}),
+                nlohmann::ordered_json::array({{{"role", nullptr}, {"content", "hi"}}}),
+                nlohmann::ordered_json::array({{{"role", "user"}, {"content", nlohmann::ordered_json::array({{{"type", 99}, {"text", "hi"}}})}}}),
+            };
+            for (const auto& msgs : malformed_msgs) {
+                ChatTemplateInput inp{};
+                inp.messages = msgs;
+
+                std::optional<core::Result<std::string>> r_jinja;
+                REQUIRE_NOTHROW(r_jinja.emplace(jinja_eng.value().render(inp)));
+                if (!r_jinja->ok()) {
+                    CHECK(r_jinja->error_code() == core::ErrorCode::InvalidArgument);
+                }
+
+                std::optional<core::Result<std::string>> r_fallback;
+                REQUIRE_NOTHROW(r_fallback.emplace(chatml_eng.value().render(inp)));
+                REQUIRE(r_fallback->ok());
+                CHECK(r_fallback->value().find("<|im_start|>") != std::string::npos);
+            }
+        }
+    }
+}
+
+TEST_CASE("CAT4-R5-M3 (M2 Residual): 0-arg declared tools & wrapped vs bare XML nesting") {
+    auto run_chunks = [](OutputParserConfig cfg, std::string_view text, size_t step) {
+        StreamingOutputParser p(cfg);
+        struct Out {
+            std::string                reasoning;
+            std::string                content;
+            std::vector<ToolCallDelta> calls;
+        } res;
+        for (size_t i = 0u; i < text.size(); i += step) {
+            const size_t n = std::min(step, text.size() - i);
+            for (const auto& d : p.feed(text.substr(i, n))) {
+                if (d.kind == DeltaKind::Reasoning) res.reasoning += d.text;
+                else if (d.kind == DeltaKind::Content) res.content += d.text;
+                else if (d.kind == DeltaKind::ToolCall) res.calls.push_back(d.tool_call);
+            }
+        }
+        for (const auto& d : p.finish()) {
+            if (d.kind == DeltaKind::Reasoning) res.reasoning += d.text;
+            else if (d.kind == DeltaKind::Content) res.content += d.text;
+            else if (d.kind == DeltaKind::ToolCall) res.calls.push_back(d.tool_call);
+        }
+        return res;
+    };
+
+    // 1. Mixed 0-arg tools (no `parameters` / no `properties`) + parameterized tool
+    {
+        const nlohmann::ordered_json tools = nlohmann::ordered_json::array({
+            {{"type", "function"}, {"function", {{"name", "get_time"}}}},
+            {{"type", "function"}, {"function", {{"name", "ping"}, {"parameters", {{"type", "object"}}}}}},
+            {{"type", "function"}, {"function", {
+                {"name", "search_files"},
+                {"parameters", {{"type", "object"}, {"properties", {{"path", {{"type", "string"}}}}}}},
+            }}},
+        });
+        const auto schemas = extract_tool_param_schemas(tools);
+        REQUIRE(schemas != nullptr);
+        CHECK(schemas->count("get_time") == 1u);
+        CHECK(schemas->at("get_time").empty());
+        CHECK(schemas->count("ping") == 1u);
+        CHECK(schemas->at("ping").empty());
+        CHECK(schemas->count("search_files") == 1u);
+        CHECK(schemas->count("example") == 0u);
+
+        OutputParserConfig cfg{};
+        cfg.format                    = ParserFormat::GenericThink;
+        cfg.allow_bare_xml_tool_calls = true;
+        cfg.tool_param_schemas        = schemas;
+
+        const std::string mixed_text =
+            "Use <function=example></function> as syntax.\n"
+            "<function=get_time></function>\n"
+            "<function=ping></function>\n";
+        for (size_t step : {size_t{1}, size_t{3}, mixed_text.size()}) {
+            const auto out = run_chunks(cfg, mixed_text, step);
+            CHECK(out.content == "Use <function=example></function> as syntax.\n");
+            REQUIRE(out.calls.size() == 2u);
+            CHECK(out.calls[0].name == "get_time");
+            CHECK(out.calls[0].arguments == "{}");
+            CHECK(out.calls[1].name == "ping");
+            CHECK(out.calls[1].arguments == "{}");
+        }
+    }
+
+    // 2. ALL declared tools are 0-arg -> prose guard MUST remain active (schemas != nullptr)!
+    {
+        const nlohmann::ordered_json only_zero_arg = nlohmann::ordered_json::array({
+            {{"type", "function"}, {"function", {{"name", "get_time"}}}},
+        });
+        const auto schemas = extract_tool_param_schemas(only_zero_arg);
+        REQUIRE(schemas != nullptr);
+        CHECK(schemas->size() == 1u);
+        CHECK(schemas->count("get_time") == 1u);
+
+        OutputParserConfig cfg{};
+        cfg.format                    = ParserFormat::GenericThink;
+        cfg.allow_bare_xml_tool_calls = true;
+        cfg.tool_param_schemas        = schemas;
+
+        const std::string prose_only = "Do not call <function=fake_tool></function> here.";
+        for (size_t step : {size_t{1}, size_t{4}, prose_only.size()}) {
+            const auto out = run_chunks(cfg, prose_only, step);
+            CHECK(out.calls.empty());
+            CHECK(out.content == prose_only);
+        }
+
+        const std::string real_zero_arg = "<function=get_time></function>";
+        for (size_t step : {size_t{1}, real_zero_arg.size()}) {
+            const auto out = run_chunks(cfg, real_zero_arg, step);
+            CHECK(out.content.empty());
+            REQUIRE(out.calls.size() == 1u);
+            CHECK(out.calls[0].name == "get_time");
+            CHECK(out.calls[0].arguments == "{}");
+        }
+    }
+}
+
+TEST_CASE("CAT4-R5-H1 & CAT3-R5-M2: Path validation, ModelLoadSpec LoRA parsing & Elastic KV budget guard") {
+    // 1. Syntactic & filesystem local GGUF path validation
+    {
+        CHECK_FALSE(validate_local_gguf_path_syntax("").ok());
+        CHECK_FALSE(validate_local_gguf_path_syntax(std::string_view("a\0b.gguf", 8)).ok());
+        CHECK_FALSE(validate_local_gguf_path_syntax(R"(\\attacker\share\evil.gguf)").ok());
+        CHECK_FALSE(validate_local_gguf_path_syntax("//attacker/share/evil.gguf").ok());
+        CHECK_FALSE(validate_local_gguf_path_syntax(R"(\\?\UNC\attacker\share\evil.gguf)").ok());
+        CHECK_FALSE(validate_local_gguf_path_syntax(R"(\\.\pipe\evil)").ok());
+        CHECK_FALSE(validate_local_gguf_path_syntax("/\\attacker\\evil.gguf").ok());
+        CHECK_FALSE(validate_local_gguf_path_syntax("\\/attacker/evil.gguf").ok());
+        CHECK(validate_local_gguf_path_syntax("/models/local.gguf").ok());
+        CHECK(validate_local_gguf_path_syntax(R"(C:\Models\local.gguf)").ok());
+
+        const auto tmp = std::filesystem::temp_directory_path() / "valinor_unit_path_guard";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp, ec);
+        std::filesystem::create_directories(tmp / "allowed", ec);
+        const auto inside_file  = tmp / "allowed" / "ok.gguf";
+        const auto outside_file = tmp / "outside.gguf";
+        {
+            std::ofstream f1(inside_file, std::ios::binary);  f1 << "GGUF";
+            std::ofstream f2(outside_file, std::ios::binary); f2 << "GGUF";
+        }
+
+        CHECK(validate_local_gguf_path(inside_file.string()).ok());
+        CHECK(validate_local_gguf_path(inside_file.string(), tmp / "allowed").ok());
+        CHECK(validate_local_gguf_path((tmp / "allowed").string()).code == core::ErrorCode::InvalidArgument);
+        CHECK(validate_local_gguf_path((tmp / "allowed" / "missing.gguf").string(), tmp / "allowed").code == core::ErrorCode::NotFound);
+        CHECK(validate_local_gguf_path(outside_file.string(), tmp / "allowed").code == core::ErrorCode::PermissionDenied);
+        CHECK(validate_local_gguf_path((tmp / "allowed" / ".." / "outside.gguf").string(), tmp / "allowed").code == core::ErrorCode::PermissionDenied);
+        CHECK(validate_local_gguf_path(inside_file.string(), tmp / "no_such_root").code == core::ErrorCode::InvalidArgument);
+
+        std::filesystem::remove_all(tmp, ec);
+    }
+
+    // 2. parse_model_load_spec: UNC rejection + optional lora/lora_adapters array parsing
+    {
+        CHECK_FALSE(parse_model_load_spec({{"model", R"(\\evil\share\m.gguf)"}}).ok());
+        CHECK_FALSE(parse_model_load_spec({{"model", "/m.gguf"}, {"draft_model", "//evil/d.gguf"}}).ok());
+        CHECK_FALSE(parse_model_load_spec({{"model", "/m.gguf"}, {"mmproj", R"(\\?\UNC\evil\mm.gguf)"}}).ok());
+        CHECK_FALSE(parse_model_load_spec({{"model", "/m.gguf"}, {"loop_adapter", "//evil/l.gguf"}}).ok());
+
+        // Empty array clears startup LoRAs
+        auto r_clear = parse_model_load_spec({{"model", "/m.gguf"}, {"lora", nlohmann::json::array()}});
+        REQUIRE(r_clear.ok());
+        CHECK(r_clear.value().lora_override);
+        CHECK(r_clear.value().lora_adapters.empty());
+
+        // String + object forms in lora_adapters
+        auto r_mix = parse_model_load_spec({
+            {"model", "/m.gguf"},
+            {"lora_adapters", nlohmann::json::array({
+                "style=/loras/style.gguf:0.75",
+                nlohmann::json{{"id", "code"}, {"path", "/loras/code.gguf"}, {"scale", 1.25}},
+                nlohmann::json{{"path", "/loras/auto_stem.gguf"}},
+            })},
+        });
+        REQUIRE(r_mix.ok());
+        CHECK(r_mix.value().lora_override);
+        REQUIRE(r_mix.value().lora_adapters.size() == 3u);
+        CHECK(r_mix.value().lora_adapters[0].id == "style");
+        CHECK(r_mix.value().lora_adapters[0].scale == doctest::Approx(0.75f));
+        CHECK(r_mix.value().lora_adapters[1].id == "code");
+        CHECK(r_mix.value().lora_adapters[1].scale == doctest::Approx(1.25f));
+        CHECK(r_mix.value().lora_adapters[2].id == "auto_stem");
+        CHECK(r_mix.value().lora_adapters[2].scale == doctest::Approx(1.0f));
+
+        // Reject malformed lora payloads
+        CHECK_FALSE(parse_model_load_spec({{"model", "/m.gguf"}, {"lora", nlohmann::json::array()}, {"lora_adapters", nlohmann::json::array()}}).ok());
+        CHECK_FALSE(parse_model_load_spec({{"model", "/m.gguf"}, {"lora", "not-array"}}).ok());
+        CHECK_FALSE(parse_model_load_spec({{"model", "/m.gguf"}, {"lora", nlohmann::json::array({123})}}).ok());
+        CHECK_FALSE(parse_model_load_spec({{"model", "/m.gguf"}, {"lora", nlohmann::json::array({R"(\\evil\l.gguf)"})}}).ok());
+        CHECK_FALSE(parse_model_load_spec({{"model", "/m.gguf"}, {"lora", nlohmann::json::array({{{"path", R"(\\evil\l.gguf)"}}})}}).ok());
+        CHECK_FALSE(parse_model_load_spec({{"model", "/m.gguf"}, {"lora", nlohmann::json::array({{{"id", "a"}}})}}).ok());
+        CHECK_FALSE(parse_model_load_spec({{"model", "/m.gguf"}, {"lora", nlohmann::json::array({{{"path", "/a.gguf"}, {"id", ""}}})}}).ok());
+        CHECK_FALSE(parse_model_load_spec({{"model", "/m.gguf"}, {"lora", nlohmann::json::array({{{"path", "/a.gguf"}, {"scale", "bad"}}})}}).ok());
+        CHECK_FALSE(parse_model_load_spec({{"model", "/m.gguf"}, {"lora", nlohmann::json::array({{{"path", "/a.gguf"}, {"scale", -1.0}}})}}).ok());
+        CHECK_FALSE(parse_model_load_spec({{"model", "/m.gguf"}, {"lora", nlohmann::json::array({"dup=/a.gguf", "dup=/b.gguf"})}}).ok());
+    }
+
+    // 3. CAT3-R5-M2: Elastic KV + Autopilot KV budget guard
+    {
+        using engine::kernels::KvDtype;
+
+        // 3a. Cascade-3 Q8/Q4 at 32K ctx: Q8/Q8 near -> Q6/Q4 far actually FITS under Q8/Q4 baseline budget!
+        ElasticKvBudgetInput c3{};
+        c3.kv_k_dtype            = KvDtype::Q8;
+        c3.kv_v_dtype            = KvDtype::Q4;
+        c3.requested_near_tokens = 1024u;
+        c3.max_ctx               = 32768u;
+        c3.max_parallel_slots    = 1u;
+        c3.n_full_layers         = 6u;
+        c3.n_swa_layers          = 0u;
+        c3.rank0_kv_heads        = 2u;
+        c3.head_dim              = 128u;
+        c3.spare_vram_bytes      = 0u;
+        c3.enforce_budget        = true;
+        auto r_c3 = plan_server_elastic_kv_under_budget(c3);
+        REQUIRE(r_c3.ok());
+        CHECK(r_c3.value().enable_elastic_kv);
+        CHECK_FALSE(r_c3.value().bypassed_for_budget);
+        CHECK(r_c3.value().resolved_kv_v == KvDtype::Q8);
+        CHECK(r_c3.value().elastic_kv_bytes <= r_c3.value().budget_kv_bytes);
+
+        // 3b. Tight GPU Muse Q8/Q4 (30 SWA layers + 10 full layers, 0 spare VRAM):
+        //     Promoting V Q4->Q8 would overshoot Autopilot's KV budget -> bypassed safely (0 overshoot)!
+        ElasticKvBudgetInput tight_muse{};
+        tight_muse.kv_k_dtype            = KvDtype::Q8;
+        tight_muse.kv_v_dtype            = KvDtype::Q4;
+        tight_muse.requested_near_tokens = 1024u;
+        tight_muse.max_ctx               = 8192u;
+        tight_muse.max_prefill_chunk     = 2048u;
+        tight_muse.max_parallel_slots    = 1u;
+        tight_muse.n_full_layers         = 10u;
+        tight_muse.n_swa_layers          = 30u;
+        tight_muse.swa_window            = 4096u;
+        tight_muse.rank0_kv_heads        = 4u;
+        tight_muse.head_dim              = 128u;
+        tight_muse.spare_vram_bytes      = 0u;
+        tight_muse.enforce_budget        = true;
+        auto r_muse = plan_server_elastic_kv_under_budget(tight_muse);
+        REQUIRE(r_muse.ok());
+        CHECK(r_muse.value().elastic_kv_bytes <= r_muse.value().budget_kv_bytes);
+
+        // 3c. Tight GPU Q4/Q4 at short ctx with 0 spare VRAM -> bypasses safely instead of jumping +50%!
+        ElasticKvBudgetInput tight_q4{};
+        tight_q4.kv_k_dtype            = KvDtype::Q4;
+        tight_q4.kv_v_dtype            = KvDtype::Q4;
+        tight_q4.requested_near_tokens = 1024u;
+        tight_q4.max_ctx               = 2048u;
+        tight_q4.max_parallel_slots    = 1u;
+        tight_q4.n_full_layers         = 6u;
+        tight_q4.rank0_kv_heads        = 2u;
+        tight_q4.head_dim              = 128u;
+        tight_q4.spare_vram_bytes      = 0u;
+        tight_q4.enforce_budget        = true;
+        auto r_q4 = plan_server_elastic_kv_under_budget(tight_q4);
+        REQUIRE(r_q4.ok());
+        CHECK(r_q4.value().bypassed_for_budget);
+        CHECK_FALSE(r_q4.value().enable_elastic_kv);
+        CHECK(r_q4.value().resolved_kv_k == KvDtype::Q4);
+        CHECK(r_q4.value().resolved_kv_v == KvDtype::Q4);
+
+        // 3d. Q8/Q8 with oversized near window at short ctx shrinks near window to stay within budget
+        ElasticKvBudgetInput shrink_q8{};
+        shrink_q8.kv_k_dtype            = KvDtype::Q8;
+        shrink_q8.kv_v_dtype            = KvDtype::Q8;
+        shrink_q8.requested_near_tokens = 1024u;
+        shrink_q8.max_ctx               = 2048u;
+        shrink_q8.max_parallel_slots    = 1u;
+        shrink_q8.n_full_layers         = 6u;
+        shrink_q8.rank0_kv_heads        = 2u;
+        shrink_q8.head_dim              = 128u;
+        shrink_q8.spare_vram_bytes      = 0u;
+        shrink_q8.enforce_budget        = true;
+        auto r_shrink = plan_server_elastic_kv_under_budget(shrink_q8);
+        REQUIRE(r_shrink.ok());
+        CHECK(r_shrink.value().enable_elastic_kv);
+        CHECK(r_shrink.value().shrunk_near_window);
+        CHECK(r_shrink.value().elastic_cfg.near_window_tokens < 1024u);
+        CHECK(r_shrink.value().elastic_kv_bytes <= r_shrink.value().budget_kv_bytes);
+
+        // 3e. Explicit -ctk q4 with --elastic-kv returns InvalidArgument; enforce_budget=false promotes Q4->Q8
+        ElasticKvBudgetInput explicit_q4 = tight_q4;
+        explicit_q4.has_explicit_kv_k = true;
+        CHECK_FALSE(plan_server_elastic_kv_under_budget(explicit_q4).ok());
+
+        ElasticKvBudgetInput no_budget = tight_q4;
+        no_budget.enforce_budget = false;
+        auto r_nb = plan_server_elastic_kv_under_budget(no_budget);
+        REQUIRE(r_nb.ok());
+        CHECK(r_nb.value().enable_elastic_kv);
+        CHECK(r_nb.value().resolved_kv_k == KvDtype::Q8);
+        CHECK(r_nb.value().resolved_kv_v == KvDtype::Q8);
     }
 }
