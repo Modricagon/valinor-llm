@@ -7,6 +7,7 @@
 #include "valinor/engine/blocks/moe_block.hpp"
 #include "valinor/engine/blocks/norm_block.hpp"
 #include "valinor/engine/blocks/recurrent_block.hpp"
+#include "valinor/engine/kv/elastic_kv.hpp"
 #include "valinor/engine/kv/paged_kv_manager.hpp"
 #include "valinor/engine/kv/radix_prefix_tree.hpp"
 #include "valinor/engine/model_runner.hpp"
@@ -408,6 +409,12 @@ private:
         runtime::HipPinnedBuffer           rec_state_pinned_{};
         runtime::HipEvent                  meta_upload_done_event{};
         bool                               meta_upload_pending  = false;
+        // Pre-allocated Elastic KV staging (allocated ONLY when elastic_kv.enabled == true; 0 B when disabled!)
+        kv::ElasticBlockPair*              elastic_pairs_dev      = nullptr;
+        uint32_t                           elastic_pairs_capacity = 0u;
+        runtime::HipPinnedBuffer           elastic_pairs_pinned_{};
+        runtime::HipEvent                  elastic_upload_done_event{};
+        bool                               elastic_upload_pending = false;
         kernels::VTopKRow*                 vtopk_local_dev      = nullptr;
         runtime::HipPinnedBuffer           vtopk_local_pinned_{};
         runtime::HipPinnedBuffer           vtopk_staging_pinned_{};
@@ -428,6 +435,7 @@ private:
     [[nodiscard]] core::Status reset_rec_slot_all_ranks(uint32_t rec_slot);
 
     [[nodiscard]] core::Status execute_cow_copies(std::span<const kv::BlockCopyOp> copies);
+    [[nodiscard]] core::Status maybe_run_elastic_kv_downquant();
     [[nodiscard]] core::Status execute_forward_batch(
         uint32_t seq_id,
         uint32_t rec_slot,
@@ -621,6 +629,7 @@ private:
     };
 
     kv::PagedKvManager                          kv_mgr_{};
+    kv::ElasticKvController                     elastic_kv_ctrl_{};
     kv::RadixPrefixTree                         prefix_tree_{};
     std::unordered_map<uint32_t, uint32_t>      seq_to_rec_slot_;
     std::unordered_map<std::string, RecurrentPrefixEntry> recurrent_prefix_cache_;

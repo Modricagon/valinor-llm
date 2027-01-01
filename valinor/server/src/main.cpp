@@ -1683,6 +1683,41 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     lcfg.max_ctx                   = resolved_ctx;
     lcfg.max_prefill_chunk         = resolved_ubatch;
     lcfg.max_parallel_slots        = resolved_parallel;
+    if (base_opts.elastic_kv) {
+        if (!has_explicit_kv_k && resolved_kv_k == engine::kernels::KvDtype::Q4) {
+            resolved_kv_k = engine::kernels::KvDtype::Q8;
+            (void)core::log_diag_info(
+                "server",
+                "elastic-kv",
+                "Promoted auto-selected Q4 near-tier K cache to Q8 for Elastic KV",
+                "near_k=q8 far_k=q6 near_window_tokens=" + std::to_string(base_opts.elastic_kv_near_tokens),
+                "Pass -ctk f16 or -ctk q8 explicitly to pin the near-tier K precision.");
+        }
+        if (!has_explicit_kv_v && resolved_kv_v == engine::kernels::KvDtype::Q4) {
+            resolved_kv_v = engine::kernels::KvDtype::Q8;
+            (void)core::log_diag_info(
+                "server",
+                "elastic-kv",
+                "Promoted auto-selected Q4 near-tier V cache to Q8 for Elastic KV",
+                "near_v=q8 far_v=q4 near_window_tokens=" + std::to_string(base_opts.elastic_kv_near_tokens),
+                "Pass -ctv f16 or -ctv q8 explicitly to pin the near-tier V precision.");
+        }
+        auto ek_res = engine::kv::make_elastic_kv_config(
+            resolved_kv_k, resolved_kv_v, base_opts.elastic_kv_near_tokens);
+        if (!ek_res.ok()) {
+            (void)core::log_diag_error(
+                "server",
+                "elastic-kv",
+                "Invalid Elastic KV near/far KV cache configuration",
+                "near_k=" + std::string(engine::kernels::kv_dtype_name(resolved_kv_k)) +
+                    " near_v=" + std::string(engine::kernels::kv_dtype_name(resolved_kv_v)) +
+                    " near_window_tokens=" + std::to_string(base_opts.elastic_kv_near_tokens) +
+                    " error=" + ek_res.status().to_string(),
+                "Use higher-precision near KV dtypes (e.g. -ctk f16 -ctv f16 or -ctk q8 -ctv q8) with --elastic-kv, or pass --no-elastic-kv when forcing Q4 KV.");
+            return ek_res.status();
+        }
+        lcfg.elastic_kv = ek_res.value();
+    }
     lcfg.kv_k_dtype                = resolved_kv_k;
     lcfg.kv_v_dtype                = resolved_kv_v;
     lcfg.kv_backing                = resolved_kv_host_sparse
@@ -2304,16 +2339,19 @@ int main(int argc, char** argv) {
 #endif
 
     if (opts.elastic_kv) {
-        engine::kv::ElasticKvConfig ekcfg{};
-        ekcfg.enabled            = true;
-        ekcfg.near_window_tokens = opts.elastic_kv_near_tokens;
-        if (auto est = ekcfg.validate(); !est.ok()) {
+        const auto near_k = opts.kv_k.value_or(engine::kernels::KvDtype::F16);
+        const auto near_v = opts.kv_v.value_or(engine::kernels::KvDtype::F16);
+        auto ek_res = engine::kv::make_elastic_kv_config(near_k, near_v, opts.elastic_kv_near_tokens);
+        if (!ek_res.ok()) {
             (void)core::log_diag_error(
                 "server",
                 "elastic-kv",
                 "Invalid Elastic KV configuration",
-                est.to_string(),
-                "Check --elastic-kv-near (positive multiple of 16) and KV cache flags.");
+                "near_k=" + std::string(engine::kernels::kv_dtype_name(near_k)) +
+                    " near_v=" + std::string(engine::kernels::kv_dtype_name(near_v)) +
+                    " near_window_tokens=" + std::to_string(opts.elastic_kv_near_tokens) +
+                    " error=" + ek_res.status().to_string(),
+                "Use higher-precision near KV dtypes (e.g. -ctk f16 -ctv f16 or -ctk q8 -ctv q8) with --elastic-kv, and ensure --elastic-kv-near is a positive multiple of 16.");
             return 2;
         }
     }

@@ -575,8 +575,13 @@ core::Status PagedKvManager::migrate_full_block_to_far(int32_t near_block_id, in
     for (uint32_t i = 1u; i < replaced_refs; ++i) {
         (void)retain_far_block(far_block_id);
     }
-    // If near block was marked cached, clear cache mark so releasing all sequence refs returns it to full_free_.
+    // If near block was marked cached, notify prefix-tree eviction listener before clearing
+    // cache mark so RadixPrefixTree detaches stale nodes and releasing all sequence refs
+    // returns near_block_id cleanly to full_free_.
     if (full_pool_[static_cast<size_t>(near_block_id)].cached) {
+        if (on_full_evict_) {
+            on_full_evict_(near_block_id);
+        }
         (void)unmark_block_cached(near_block_id);
     }
     for (uint32_t i = 0u; i < replaced_refs; ++i) {

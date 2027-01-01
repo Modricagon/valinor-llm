@@ -48,6 +48,35 @@ struct ElasticKvConfig {
     [[nodiscard]] core::Status validate() const;
 };
 
+// Pure Zone 1 helper: derives a valid ElasticKvConfig from near KV dtypes + near window.
+// Automatically selects strictly lower-precision far K/V dtypes (e.g. F16/Fp8/Q8 -> Q6/Q4;
+// Q6 -> Q5/Q4; Q5 -> Q4/Q4). Returns InvalidArgument if near K or V is already Q4 or invalid.
+[[nodiscard]] core::Result<ElasticKvConfig> make_elastic_kv_config(
+    kernels::KvDtype near_k_dtype,
+    kernels::KvDtype near_v_dtype,
+    uint32_t near_window_tokens = 1024u,
+    ElasticKvMode mode = ElasticKvMode::DualTierPool);
+
+struct ElasticKvPoolPlan {
+    uint32_t near_full_blocks = 0u;
+    uint32_t far_full_blocks  = 0u;
+};
+
+// Pure Zone 1 helper: plans near/far full-attention KV pool block counts for a runner.
+// Returns {total_full_blocks, 0u} (0 B extra VRAM) when disabled or in InPlace mode.
+[[nodiscard]] ElasticKvPoolPlan plan_elastic_kv_pool_blocks(
+    const ElasticKvConfig& cfg,
+    uint32_t total_full_blocks,
+    uint32_t max_ctx,
+    uint32_t max_parallel_slots = 1u) noexcept;
+
+// Pure Zone 1 helper: clamps a prefill chunk to fit safely inside currently available
+// near-tier KV blocks so DualTierPool chunked prefill can migrate older blocks between chunks
+// without running out of near-tier capacity.
+[[nodiscard]] uint32_t compute_elastic_kv_prefill_chunk(
+    uint32_t requested_chunk,
+    uint32_t available_near_blocks) noexcept;
+
 struct ElasticDownquantOp {
     int32_t  src_block   = -1;   // Physical block ID in near pool
     int32_t  dst_block   = -1;   // Physical block ID in far pool (or == src_block when in_place)
@@ -194,6 +223,9 @@ struct ElasticKvAttentionParams {
     uint32_t                   swa_ring_blocks     = 0u;
     uint32_t                   max_n_kv_hint       = 0u;
     uint32_t                   num_splits_override = 0u;
+    uint32_t                   gqa_ratio_override  = 0u;    // Optional global GQA ratio for straddling TP ranks (0 = n_head_q / n_head_kv)
+    uint32_t                   gqa_q_offset        = 0u;    // Global Q-head start offset on this TP rank
+    uint32_t                   gqa_kv_offset       = 0u;    // Global KV-head start offset on this TP rank
     float                      scale               = 0.0f;    // <= 0 => 1/sqrt(head_dim)
     bool                       causal              = true;
     kernels::KvDtype           near_k_dtype        = kernels::KvDtype::F16;
@@ -212,6 +244,48 @@ struct ElasticKvAttentionParams {
 [[nodiscard]] core::Status launch_elastic_kv_paged_attention_decode(
     const runtime::HipStream& stream,
     const ElasticKvAttentionParams& params);
+
+struct ElasticKvAttentionBatchedParams {
+    const void*                     q_f16               = nullptr; // [B, n_head_q, head_dim] FP16
+    const void*                     near_k_pool         = nullptr;
+    const void*                     near_v_pool         = nullptr;
+    const void*                     far_k_pool          = nullptr; // nullptr or == near_k_pool => in-place far blocks
+    const void*                     far_v_pool          = nullptr; // nullptr or == near_v_pool => in-place far blocks
+    const void*                     gate_f16_opt        = nullptr; // Optional [B, n_head_q, head_dim] FP16
+    void*                           out_f16             = nullptr; // Optional [B, n_head_q, head_dim] FP16
+    float*                          out_f32             = nullptr; // Optional [B, n_head_q, head_dim] FP32
+    const runtime::BatchStepParams* batch_params_dev    = nullptr; // Device BatchStepParams
+    void*                           scratch             = nullptr; // Optional split-KV partial buffer
+    size_t                          scratch_bytes       = 0u;
+    uint32_t                        B                   = 0u;      // 1..kMaxParallelSlots
+    uint32_t                        n_head_q            = 0u;
+    uint32_t                        n_head_kv           = 0u;
+    uint32_t                        head_dim            = 0u;      // Multiple of 32, <= 256
+    uint32_t                        swa_window          = 0u;
+    uint32_t                        swa_ring_blocks     = 0u;
+    uint32_t                        max_n_kv_hint       = 0u;
+    uint32_t                        num_splits_override = 0u;
+    uint32_t                        gqa_ratio_override  = 0u;
+    uint32_t                        gqa_q_offset        = 0u;
+    uint32_t                        gqa_kv_offset       = 0u;
+    float                           scale               = 0.0f;    // <= 0 => 1/sqrt(head_dim)
+    bool                            causal              = true;
+    kernels::KvDtype                near_k_dtype        = kernels::KvDtype::F16;
+    kernels::KvDtype                near_v_dtype        = kernels::KvDtype::F16;
+    kernels::KvDtype                far_k_dtype         = kernels::KvDtype::Q6;
+    kernels::KvDtype                far_v_dtype         = kernels::KvDtype::Q4;
+};
+
+[[nodiscard]] size_t elastic_kv_attention_batched_required_scratch_bytes(
+    uint32_t B,
+    uint32_t n_head_q,
+    uint32_t head_dim,
+    uint32_t max_n_kv_hint,
+    uint32_t num_splits_override = 0u) noexcept;
+
+[[nodiscard]] core::Status launch_elastic_kv_paged_attention_batched(
+    const runtime::HipStream& stream,
+    const ElasticKvAttentionBatchedParams& params);
 
 // Pure Zone 1 CPU reference for mixed-tier Elastic KV attention (FP64 internal softmax/dot).
 [[nodiscard]] core::Status cpu_reference_elastic_kv_attention(
@@ -247,6 +321,11 @@ namespace detail {
 [[nodiscard]] core::Status hip_launch_elastic_kv_paged_attention_decode(
     const runtime::HipStream& stream,
     const ElasticKvAttentionParams& params,
+    uint32_t num_splits);
+
+[[nodiscard]] core::Status hip_launch_elastic_kv_paged_attention_batched(
+    const runtime::HipStream& stream,
+    const ElasticKvAttentionBatchedParams& params,
     uint32_t num_splits);
 #endif
 } // namespace detail

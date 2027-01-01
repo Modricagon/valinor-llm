@@ -42,6 +42,9 @@ uint32_t select_elastic_splits(
     if (num_splits_override > 0u) {
         return std::clamp<uint32_t>(num_splits_override, 1u, kMaxElasticSplits);
     }
+    if (T > 16u) {
+        return 1u;
+    }
     const uint32_t total_blocks = (n_kv_hint + kernels::kKvBlockSize - 1u) / kernels::kKvBlockSize;
     if (total_blocks < 16u) {
         return 1u;
@@ -53,6 +56,62 @@ uint32_t select_elastic_splits(
     const uint32_t desired = (256u + base_wgs - 1u) / base_wgs;
     const uint32_t max_s   = std::min<uint32_t>(total_blocks / 8u, 16u);
     return std::max<uint32_t>(1u, std::min<uint32_t>(desired, max_s));
+}
+
+uint32_t select_elastic_batched_splits(
+    uint32_t B,
+    uint32_t n_head_q,
+    uint32_t max_n_kv_hint,
+    uint32_t num_splits_override) noexcept {
+    if (B == 0u || B > runtime::kMaxParallelSlots || n_head_q == 0u) {
+        return 1u;
+    }
+    if (num_splits_override > 0u) {
+        return std::clamp<uint32_t>(num_splits_override, 1u, kMaxElasticSplits);
+    }
+    const uint32_t total_blocks = (max_n_kv_hint + kernels::kKvBlockSize - 1u) / kernels::kKvBlockSize;
+    if (total_blocks < 16u) {
+        return 1u;
+    }
+    const uint32_t base_wgs = B * n_head_q;
+    if (base_wgs >= 256u) {
+        return 1u;
+    }
+    const uint32_t desired = (256u + base_wgs - 1u) / base_wgs;
+    const uint32_t max_s   = std::min<uint32_t>(total_blocks / 8u, 16u);
+    return std::max<uint32_t>(1u, std::min<uint32_t>(desired, max_s));
+}
+
+kernels::KvDtype default_far_k_dtype_for(kernels::KvDtype near_k) noexcept {
+    switch (near_k) {
+        case kernels::KvDtype::F16:
+        case kernels::KvDtype::Fp8:
+        case kernels::KvDtype::Q8:
+            return kernels::KvDtype::Q6;
+        case kernels::KvDtype::Q6:
+            return kernels::KvDtype::Q5;
+        case kernels::KvDtype::Q5:
+            return kernels::KvDtype::Q4;
+        case kernels::KvDtype::Q4:
+        case kernels::KvDtype::Unknown:
+            return kernels::KvDtype::Q4;
+    }
+    return kernels::KvDtype::Q4;
+}
+
+kernels::KvDtype default_far_v_dtype_for(kernels::KvDtype near_v) noexcept {
+    switch (near_v) {
+        case kernels::KvDtype::F16:
+        case kernels::KvDtype::Fp8:
+        case kernels::KvDtype::Q8:
+        case kernels::KvDtype::Q6:
+        case kernels::KvDtype::Q5:
+            return kernels::KvDtype::Q4;
+        case kernels::KvDtype::Q4:
+        case kernels::KvDtype::Unknown:
+            return kernels::KvDtype::Q4;
+    }
+    return kernels::KvDtype::Q4;
 }
 
 } // namespace
@@ -116,6 +175,69 @@ core::Status ElasticKvConfig::validate() const {
             "ElasticKvConfig: pressure_target_ratio must be finite and in [0.0, pressure_trigger_ratio]");
     }
     return core::Status::Ok();
+}
+
+core::Result<ElasticKvConfig> make_elastic_kv_config(
+    kernels::KvDtype near_k_dtype,
+    kernels::KvDtype near_v_dtype,
+    uint32_t near_window_tokens,
+    ElasticKvMode mode) {
+    ElasticKvConfig cfg{};
+    cfg.enabled            = true;
+    cfg.mode               = mode;
+    cfg.near_k_dtype       = near_k_dtype;
+    cfg.near_v_dtype       = near_v_dtype;
+    cfg.far_k_dtype        = default_far_k_dtype_for(near_k_dtype);
+    cfg.far_v_dtype        = default_far_v_dtype_for(near_v_dtype);
+    cfg.near_window_tokens = near_window_tokens;
+    if (auto st = cfg.validate(); !st.ok()) {
+        return st;
+    }
+    return cfg;
+}
+
+ElasticKvPoolPlan plan_elastic_kv_pool_blocks(
+    const ElasticKvConfig& cfg,
+    uint32_t total_full_blocks,
+    uint32_t max_ctx,
+    uint32_t max_parallel_slots) noexcept {
+    ElasticKvPoolPlan plan{};
+    plan.near_full_blocks = total_full_blocks;
+    plan.far_full_blocks  = 0u;
+    if (!cfg.enabled || total_full_blocks == 0u || cfg.mode != ElasticKvMode::DualTierPool) {
+        return plan;
+    }
+
+    const uint32_t bs              = kernels::kKvBlockSize;
+    const uint32_t slots           = std::max<uint32_t>(1u, max_parallel_slots);
+    const uint32_t near_win_blocks = std::max<uint32_t>(1u, (cfg.near_window_tokens + bs - 1u) / bs);
+    const uint32_t win_all         = near_win_blocks * slots;
+    const float    eff_target      = std::clamp(cfg.pressure_target_ratio, 0.20f, 0.90f);
+    const uint32_t hyst_near       = static_cast<uint32_t>(std::ceil(static_cast<double>(win_all) / static_cast<double>(eff_target)));
+    const uint32_t burst_near      = win_all + std::max<uint32_t>(4u, win_all / 2u);
+    const uint32_t desired_near    = std::max<uint32_t>(hyst_near, burst_near) + 2u * slots;
+    const uint32_t min_near        = near_win_blocks + 2u;
+
+    plan.near_full_blocks = std::min<uint32_t>(total_full_blocks, std::max<uint32_t>(desired_near, min_near));
+
+    const uint32_t freed_from_near = total_full_blocks - plan.near_full_blocks;
+    const uint32_t ctx_blocks      = (max_ctx > 0u) ? ((max_ctx + bs - 1u) / bs) : total_full_blocks;
+    const uint32_t distant_ctx     = (ctx_blocks > near_win_blocks)
+                                         ? (ctx_blocks - near_win_blocks)
+                                         : std::min<uint32_t>(ctx_blocks, total_full_blocks / 2u);
+    plan.far_full_blocks           = std::max<uint32_t>(4u, std::max<uint32_t>(freed_from_near, distant_ctx));
+    return plan;
+}
+
+uint32_t compute_elastic_kv_prefill_chunk(
+    uint32_t requested_chunk,
+    uint32_t available_near_blocks) noexcept {
+    if (requested_chunk == 0u) {
+        return 0u;
+    }
+    const uint32_t safe_blocks = (available_near_blocks >= 3u) ? (available_near_blocks - 1u) : 1u;
+    const uint64_t cap_toks    = static_cast<uint64_t>(safe_blocks) * static_cast<uint64_t>(kernels::kKvBlockSize);
+    return static_cast<uint32_t>(std::min<uint64_t>(requested_chunk, cap_toks));
 }
 
 // ---------------------------------------------------------------------------
@@ -543,11 +665,26 @@ core::Status launch_elastic_kv_paged_attention_decode(
             core::ErrorCode::InvalidArgument,
             "launch_elastic_kv_paged_attention_decode: missing block_table_dev and step_params_dev");
     }
-    if (params.n_head_q == 0u || params.n_head_kv == 0u || (params.n_head_q % params.n_head_kv) != 0u ||
+    if (params.n_head_q == 0u || params.n_head_kv == 0u ||
         params.head_dim == 0u || (params.head_dim % kernels::kKvSubBlock) != 0u || params.head_dim > 256u) {
         return core::Status::Error(
             core::ErrorCode::InvalidArgument,
             "launch_elastic_kv_paged_attention_decode: invalid head geometry");
+    }
+    if (params.gqa_ratio_override == 0u) {
+        if ((params.n_head_q % params.n_head_kv) != 0u) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "launch_elastic_kv_paged_attention_decode: n_head_q not divisible by n_head_kv");
+        }
+    } else {
+        const uint32_t kv_first = params.gqa_q_offset / params.gqa_ratio_override;
+        const uint32_t kv_last  = (params.gqa_q_offset + params.n_head_q - 1u) / params.gqa_ratio_override;
+        if (kv_first < params.gqa_kv_offset || kv_last >= params.gqa_kv_offset + params.n_head_kv) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "launch_elastic_kv_paged_attention_decode: straddling GQA offset out of range");
+        }
     }
     if (!kernels::is_valid_kv_dtype(params.near_k_dtype) || !kernels::is_valid_kv_dtype(params.near_v_dtype) ||
         !kernels::is_valid_kv_dtype(params.far_k_dtype) || !kernels::is_valid_kv_dtype(params.far_v_dtype)) {
@@ -572,6 +709,86 @@ core::Status launch_elastic_kv_paged_attention_decode(
 #else
     (void)stream;
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "Elastic KV attention kernel requires HIP");
+#endif
+}
+
+size_t elastic_kv_attention_batched_required_scratch_bytes(
+    uint32_t B,
+    uint32_t n_head_q,
+    uint32_t head_dim,
+    uint32_t max_n_kv_hint,
+    uint32_t num_splits_override) noexcept {
+    const uint32_t splits = select_elastic_batched_splits(B, n_head_q, max_n_kv_hint, num_splits_override);
+    if (splits <= 1u) {
+        return 0u;
+    }
+    const uint64_t slot_floats = static_cast<uint64_t>(head_dim) + 4ull;
+    const uint64_t total_bytes =
+        static_cast<uint64_t>(B) * static_cast<uint64_t>(n_head_q) *
+        static_cast<uint64_t>(splits) * slot_floats * sizeof(float);
+    return static_cast<size_t>((total_bytes + 255ull) & ~255ull);
+}
+
+core::Status launch_elastic_kv_paged_attention_batched(
+    const runtime::HipStream& stream,
+    const ElasticKvAttentionBatchedParams& params) {
+    if (params.B == 0u) {
+        return core::Status::Ok();
+    }
+    if (params.B > runtime::kMaxParallelSlots) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "launch_elastic_kv_paged_attention_batched: B exceeds kMaxParallelSlots");
+    }
+    if (params.q_f16 == nullptr || params.near_k_pool == nullptr || params.near_v_pool == nullptr ||
+        params.batch_params_dev == nullptr || (params.out_f16 == nullptr && params.out_f32 == nullptr)) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "launch_elastic_kv_paged_attention_batched: missing required Q/K/V/batch_params/output buffer");
+    }
+    if (params.n_head_q == 0u || params.n_head_kv == 0u ||
+        params.head_dim == 0u || (params.head_dim % kernels::kKvSubBlock) != 0u || params.head_dim > 256u) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "launch_elastic_kv_paged_attention_batched: invalid head geometry");
+    }
+    if (params.gqa_ratio_override == 0u) {
+        if ((params.n_head_q % params.n_head_kv) != 0u) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "launch_elastic_kv_paged_attention_batched: n_head_q not divisible by n_head_kv");
+        }
+    } else {
+        const uint32_t kv_first = params.gqa_q_offset / params.gqa_ratio_override;
+        const uint32_t kv_last  = (params.gqa_q_offset + params.n_head_q - 1u) / params.gqa_ratio_override;
+        if (kv_first < params.gqa_kv_offset || kv_last >= params.gqa_kv_offset + params.n_head_kv) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "launch_elastic_kv_paged_attention_batched: straddling GQA offset out of range");
+        }
+    }
+    if (!kernels::is_valid_kv_dtype(params.near_k_dtype) || !kernels::is_valid_kv_dtype(params.near_v_dtype) ||
+        !kernels::is_valid_kv_dtype(params.far_k_dtype) || !kernels::is_valid_kv_dtype(params.far_v_dtype)) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "launch_elastic_kv_paged_attention_batched: invalid near/far KV dtypes");
+    }
+    const uint32_t num_splits = select_elastic_batched_splits(
+        params.B, params.n_head_q, params.max_n_kv_hint, params.num_splits_override);
+    if (num_splits > 1u) {
+        const size_t req_b = elastic_kv_attention_batched_required_scratch_bytes(
+            params.B, params.n_head_q, params.head_dim, params.max_n_kv_hint, num_splits);
+        if (params.scratch == nullptr || params.scratch_bytes < req_b) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "launch_elastic_kv_paged_attention_batched: split-KV scratch buffer too small");
+        }
+    }
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    return detail::hip_launch_elastic_kv_paged_attention_batched(stream, params, num_splits);
+#else
+    (void)stream;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "Elastic KV batched attention kernel requires HIP");
 #endif
 }
 

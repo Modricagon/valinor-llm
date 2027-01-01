@@ -1474,3 +1474,529 @@ TEST_CASE("M2 Audit C1+C3 GPU: TP=2 virtual-rank LoRA matches TP=1 across all pr
         CHECK(cosine_similarity(h_y1, h_tp2) >= 0.9999);
     }
 }
+
+// ===========================================================================
+// 7. M2 Audit C5: End-to-End Runner GPU Tests for --elastic-kv
+//    (Toy MuseGlimmerRunner + Toy NemotronHMoeRunner with live downquant,
+//     mixed near/far attention, Graph==NoGraph parity, & HotLoopGuard == 0)
+// ===========================================================================
+namespace {
+
+class ToyC5BinWriter {
+public:
+    template <typename T>
+    void write_le(T v) {
+        const size_t pos = buf_.size();
+        buf_.resize(pos + sizeof(T));
+        std::memcpy(buf_.data() + pos, &v, sizeof(T));
+    }
+    void write_string(std::string_view s) {
+        write_le<uint64_t>(s.size());
+        buf_.insert(buf_.end(), s.begin(), s.end());
+    }
+    void write_kv_string(std::string_view k, std::string_view v) {
+        write_string(k);
+        write_le<uint32_t>(static_cast<uint32_t>(valinor::core::GgufValueType::String));
+        write_string(v);
+        ++kv_count_;
+    }
+    void write_kv_u32(std::string_view k, uint32_t v) {
+        write_string(k);
+        write_le<uint32_t>(static_cast<uint32_t>(valinor::core::GgufValueType::Uint32));
+        write_le<uint32_t>(v);
+        ++kv_count_;
+    }
+    void write_kv_f32(std::string_view k, float v) {
+        write_string(k);
+        write_le<uint32_t>(static_cast<uint32_t>(valinor::core::GgufValueType::Float32));
+        write_le<float>(v);
+        ++kv_count_;
+    }
+    void write_kv_bool(std::string_view k, bool v) {
+        write_string(k);
+        write_le<uint32_t>(static_cast<uint32_t>(valinor::core::GgufValueType::Bool));
+        write_le<uint8_t>(v ? 1u : 0u);
+        ++kv_count_;
+    }
+    void write_kv_bool_array(std::string_view k, const std::vector<bool>& vals) {
+        write_string(k);
+        write_le<uint32_t>(static_cast<uint32_t>(valinor::core::GgufValueType::Array));
+        write_le<uint32_t>(static_cast<uint32_t>(valinor::core::GgufValueType::Bool));
+        write_le<uint64_t>(vals.size());
+        for (bool b : vals) write_le<uint8_t>(b ? 1u : 0u);
+        ++kv_count_;
+    }
+    void write_kv_u32_array(std::string_view k, const std::vector<uint32_t>& vals) {
+        write_string(k);
+        write_le<uint32_t>(static_cast<uint32_t>(valinor::core::GgufValueType::Array));
+        write_le<uint32_t>(static_cast<uint32_t>(valinor::core::GgufValueType::Uint32));
+        write_le<uint64_t>(vals.size());
+        for (uint32_t v : vals) write_le<uint32_t>(v);
+        ++kv_count_;
+    }
+    void write_kv_string_array(std::string_view k, const std::vector<std::string>& vals) {
+        write_string(k);
+        write_le<uint32_t>(static_cast<uint32_t>(valinor::core::GgufValueType::Array));
+        write_le<uint32_t>(static_cast<uint32_t>(valinor::core::GgufValueType::String));
+        write_le<uint64_t>(vals.size());
+        for (const auto& s : vals) write_string(s);
+        ++kv_count_;
+    }
+    void append_bytes(const std::vector<uint8_t>& b) { buf_.insert(buf_.end(), b.begin(), b.end()); }
+    void pad_to(size_t align) {
+        const size_t rem = buf_.size() % align;
+        if (rem != 0u) buf_.resize(buf_.size() + (align - rem), 0u);
+    }
+    std::vector<uint8_t>& bytes() noexcept { return buf_; }
+    uint64_t              kv_count() const noexcept { return kv_count_; }
+
+private:
+    std::vector<uint8_t> buf_;
+    uint64_t             kv_count_ = 0u;
+};
+
+struct ToyC5Tensor {
+    std::string           name;
+    std::vector<uint64_t> dims;
+    GgufQuantType         qtype = GgufQuantType::F32;
+    std::vector<uint8_t>  data;
+    uint64_t              rel_offset = 0u;
+};
+
+Status write_c5_gguf_file(
+    const std::filesystem::path& path,
+    ToyC5BinWriter& kv,
+    std::vector<ToyC5Tensor>& tensors) {
+    constexpr uint32_t kAlign = 32u;
+    uint64_t rel_cursor = 0u;
+    for (auto& t : tensors) {
+        const uint64_t rem = rel_cursor % kAlign;
+        if (rem != 0u) rel_cursor += (kAlign - rem);
+        t.rel_offset = rel_cursor;
+        rel_cursor  += t.data.size();
+    }
+    ToyC5BinWriter file;
+    file.write_le<uint32_t>(0x46554747u); // "GGUF"
+    file.write_le<uint32_t>(3u);
+    file.write_le<uint64_t>(tensors.size());
+    file.write_le<uint64_t>(kv.kv_count());
+    file.append_bytes(kv.bytes());
+    for (const auto& t : tensors) {
+        file.write_string(t.name);
+        file.write_le<uint32_t>(static_cast<uint32_t>(t.dims.size()));
+        for (uint64_t d : t.dims) file.write_le<uint64_t>(d);
+        file.write_le<uint32_t>(static_cast<uint32_t>(t.qtype));
+        file.write_le<uint64_t>(t.rel_offset);
+    }
+    file.pad_to(kAlign);
+    const size_t data_base = file.bytes().size();
+    file.bytes().resize(data_base + static_cast<size_t>(rel_cursor), 0u);
+    for (const auto& t : tensors) {
+        std::memcpy(file.bytes().data() + data_base + t.rel_offset, t.data.data(), t.data.size());
+    }
+    valinor::core::RealFileSystem io;
+    return io.write_all(path, file.bytes());
+}
+
+std::vector<std::string> make_c5_vocab(uint32_t V) {
+    std::vector<std::string> tok(V);
+    tok[0] = "<bos>";
+    tok[1] = "<eos>";
+    for (uint32_t i = 2u; i < V; ++i) {
+        tok[i] = "t" + std::to_string(i);
+    }
+    return tok;
+}
+
+Status write_c5_toy_muse_gguf(const std::filesystem::path& path) {
+    constexpr uint32_t H = 256u, FFN = 512u, n_hq = 4u, n_hkv = 2u, D = 64u, V = 256u, n_layers = 2u;
+    constexpr uint32_t Q_DIM = n_hq * D, K_DIM = n_hkv * D;
+    uint32_t rng = 0xC5A10001u;
+    std::vector<ToyC5Tensor> tensors;
+
+    auto add_norm = [&](std::string name, uint32_t dim) {
+        std::vector<float> vals(dim);
+        for (uint32_t i = 0u; i < dim; ++i) vals[i] = 1.0f + rand_f32(rng, 0.05f);
+        ToyC5Tensor t{std::move(name), {dim}, GgufQuantType::F32, std::vector<uint8_t>(dim * sizeof(float)), 0u};
+        std::memcpy(t.data.data(), vals.data(), t.data.size());
+        tensors.push_back(std::move(t));
+    };
+    auto add_f16 = [&](std::string name, uint32_t rows, uint32_t cols, float scale_mult) {
+        const float s = scale_mult / std::sqrt(static_cast<float>(cols));
+        std::vector<uint16_t> w(static_cast<size_t>(rows) * cols);
+        for (auto& v : w) v = f32_to_f16(rand_f32(rng, s));
+        ToyC5Tensor t{std::move(name), {cols, rows}, GgufQuantType::F16, std::vector<uint8_t>(w.size() * 2u), 0u};
+        std::memcpy(t.data.data(), w.data(), t.data.size());
+        tensors.push_back(std::move(t));
+    };
+
+    add_f16("token_embd.weight", V, H, 1.8f);
+    add_f16("output.weight", V, H, 2.0f);
+    add_norm("output_norm.weight", H);
+    for (uint32_t l = 0u; l < n_layers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        add_f16(p + "attn_q.weight", Q_DIM, H, 0.7f);
+        add_f16(p + "attn_k.weight", K_DIM, H, 0.7f);
+        add_f16(p + "attn_v.weight", K_DIM, H, 0.7f);
+        add_f16(p + "attn_gate.weight", Q_DIM, H, 0.7f);
+        add_f16(p + "attn_output.weight", H, Q_DIM, 0.5f);
+        add_f16(p + "ffn_gate.weight", FFN, H, 0.6f);
+        add_f16(p + "ffn_up.weight", FFN, H, 0.6f);
+        add_f16(p + "ffn_down.weight", H, FFN, 0.5f);
+        add_norm(p + "attn_norm.weight", H);
+        add_norm(p + "ffn_norm.weight", H);
+        add_norm(p + "post_attention_norm.weight", H);
+        add_norm(p + "post_ffw_norm.weight", H);
+        add_norm(p + "attn_q_norm.weight", D);
+        add_norm(p + "attn_k_norm.weight", D);
+    }
+
+    ToyC5BinWriter kv;
+    kv.write_kv_string("general.architecture", "muse-glimmer");
+    kv.write_kv_string("general.name", "Toy-Muse-C5-ElasticKV");
+    kv.write_kv_u32("general.alignment", 32u);
+    kv.write_kv_u32("muse-glimmer.block_count", n_layers);
+    kv.write_kv_u32("muse-glimmer.embedding_length", H);
+    kv.write_kv_u32("muse-glimmer.feed_forward_length", FFN);
+    kv.write_kv_u32("muse-glimmer.attention.head_count", n_hq);
+    kv.write_kv_u32("muse-glimmer.attention.head_count_kv", n_hkv);
+    kv.write_kv_u32("muse-glimmer.attention.key_length", D);
+    kv.write_kv_u32("muse-glimmer.attention.value_length", D);
+    kv.write_kv_u32("muse-glimmer.rope.dimension_count", D);
+    kv.write_kv_f32("muse-glimmer.rope.freq_base", 500000.0f);
+    kv.write_kv_f32("muse-glimmer.rope.freq_base_swa", 10000.0f);
+    kv.write_kv_f32("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5f);
+    kv.write_kv_u32("muse-glimmer.attention.sliding_window", 64u);
+    kv.write_kv_bool_array("muse-glimmer.attention.sliding_window_pattern", {true, false});
+    kv.write_kv_f32("muse-glimmer.logit_scale", 1.0f);
+    kv.write_kv_f32("muse-glimmer.final_logit_softcapping", 30.0f);
+    kv.write_kv_u32("muse-glimmer.vocab_size", V);
+    kv.write_kv_u32("muse-glimmer.context_length", 256u);
+    kv.write_kv_string("tokenizer.model", "gpt2");
+    kv.write_kv_string("tokenizer.pre", "inkling2");
+    kv.write_kv_string_array("tokenizer.tokens", make_c5_vocab(V));
+    kv.write_kv_string_array("tokenizer.merges", {"t h", "e r"});
+    kv.write_kv_u32("tokenizer.bos_token_id", 0u);
+    kv.write_kv_u32("tokenizer.eos_token_id", 1u);
+    return write_c5_gguf_file(path, kv, tensors);
+}
+
+Status write_c5_toy_cascade3_gguf(const std::filesystem::path& path) {
+    constexpr uint32_t H = 256u, V = 256u;
+    constexpr uint32_t ssm_n_heads = 4u, ssm_head_dim = 64u, ssm_n_groups = 2u, ssm_d_state = 16u, ssm_d_conv = 4u;
+    constexpr uint32_t d_inner = ssm_n_heads * ssm_head_dim;
+    constexpr uint32_t conv_dim = d_inner + 2u * ssm_n_groups * ssm_d_state;
+    constexpr uint32_t proj_dim = 2u * d_inner + 2u * ssm_n_groups * ssm_d_state + ssm_n_heads;
+    constexpr uint32_t moe_n_exp = 4u, moe_top_k = 2u, moe_exp_ffn = 128u, moe_sh_ffn = 128u;
+    constexpr uint32_t n_hq = 4u, n_hkv = 2u, D = 64u, q_dim = n_hq * D, kv_dim = n_hkv * D;
+    uint32_t rng = 0xC5B20002u;
+    std::vector<ToyC5Tensor> tensors;
+
+    auto add_f32_1d = [&](std::string name, uint32_t dim, float base_v, float noise) {
+        std::vector<float> vals(dim);
+        for (uint32_t i = 0u; i < dim; ++i) vals[i] = base_v + rand_f32(rng, noise);
+        ToyC5Tensor t{std::move(name), {dim}, GgufQuantType::F32, std::vector<uint8_t>(dim * sizeof(float)), 0u};
+        std::memcpy(t.data.data(), vals.data(), t.data.size());
+        tensors.push_back(std::move(t));
+    };
+    auto add_f32_2d = [&](std::string name, uint32_t rows, uint32_t cols, float scale_mult) {
+        const float s = scale_mult / std::sqrt(static_cast<float>(cols));
+        std::vector<float> vals(static_cast<size_t>(rows) * cols);
+        for (auto& v : vals) v = rand_f32(rng, s);
+        ToyC5Tensor t{std::move(name), {cols, rows}, GgufQuantType::F32, std::vector<uint8_t>(vals.size() * sizeof(float)), 0u};
+        std::memcpy(t.data.data(), vals.data(), t.data.size());
+        tensors.push_back(std::move(t));
+    };
+    auto add_f16 = [&](std::string name, uint32_t rows, uint32_t cols, float scale_mult) {
+        const float s = scale_mult / std::sqrt(static_cast<float>(cols));
+        std::vector<uint16_t> w(static_cast<size_t>(rows) * cols);
+        for (auto& v : w) v = f32_to_f16(rand_f32(rng, s));
+        ToyC5Tensor t{std::move(name), {cols, rows}, GgufQuantType::F16, std::vector<uint8_t>(w.size() * 2u), 0u};
+        std::memcpy(t.data.data(), w.data(), t.data.size());
+        tensors.push_back(std::move(t));
+    };
+    auto add_exps_f16 = [&](std::string name, uint32_t n_exp, uint32_t rows, uint32_t cols, float scale_mult) {
+        const float s = scale_mult / std::sqrt(static_cast<float>(cols));
+        std::vector<uint16_t> w(static_cast<size_t>(n_exp) * rows * cols);
+        for (auto& v : w) v = f32_to_f16(rand_f32(rng, s));
+        ToyC5Tensor t{std::move(name), {cols, rows, n_exp}, GgufQuantType::F16, std::vector<uint8_t>(w.size() * 2u), 0u};
+        std::memcpy(t.data.data(), w.data(), t.data.size());
+        tensors.push_back(std::move(t));
+    };
+
+    add_f16("token_embd.weight", V, H, 1.8f);
+    add_f16("output.weight", V, H, 2.0f);
+    add_f32_1d("output_norm.weight", H, 1.0f, 0.06f);
+
+    // Layer 0: Mamba-2
+    add_f32_1d("blk.0.attn_norm.weight", H, 1.0f, 0.06f);
+    add_f16("blk.0.ssm_in.weight", proj_dim, H, 0.7f);
+    add_f16("blk.0.ssm_out.weight", H, d_inner, 0.6f);
+    add_f32_2d("blk.0.ssm_conv1d.weight", conv_dim, ssm_d_conv, 0.5f);
+    add_f32_1d("blk.0.ssm_conv1d.bias", conv_dim, 0.0f, 0.04f);
+    add_f32_1d("blk.0.ssm_dt.bias", ssm_n_heads, 0.2f, 0.08f);
+    add_f32_1d("blk.0.ssm_a", ssm_n_heads, -1.2f, 0.3f);
+    add_f32_1d("blk.0.ssm_d", ssm_n_heads, 1.0f, 0.08f);
+    add_f32_1d("blk.0.ssm_norm.weight", d_inner, 1.0f, 0.06f);
+
+    // Layer 1: MoE
+    add_f32_1d("blk.1.attn_norm.weight", H, 1.0f, 0.06f);
+    add_f32_2d("blk.1.ffn_gate_inp.weight", moe_n_exp, H, 1.0f);
+    add_f32_1d("blk.1.exp_probs_b.bias", moe_n_exp, 0.0f, 0.1f);
+    add_exps_f16("blk.1.ffn_up_exps.weight", moe_n_exp, moe_exp_ffn, H, 0.6f);
+    add_exps_f16("blk.1.ffn_down_exps.weight", moe_n_exp, H, moe_exp_ffn, 0.5f);
+    add_f16("blk.1.ffn_up_shexp.weight", moe_sh_ffn, H, 0.6f);
+    add_f16("blk.1.ffn_down_shexp.weight", H, moe_sh_ffn, 0.5f);
+
+    // Layer 2: NoPE GQA Attention
+    add_f32_1d("blk.2.attn_norm.weight", H, 1.0f, 0.06f);
+    add_f16("blk.2.attn_q.weight", q_dim, H, 0.7f);
+    add_f16("blk.2.attn_k.weight", kv_dim, H, 0.7f);
+    add_f16("blk.2.attn_v.weight", kv_dim, H, 0.7f);
+    add_f16("blk.2.attn_output.weight", H, q_dim, 0.6f);
+
+    ToyC5BinWriter kv;
+    kv.write_kv_string("general.architecture", "nemotron_h_moe");
+    kv.write_kv_string("general.name", "Toy-Cascade3-C5-ElasticKV");
+    kv.write_kv_u32("general.alignment", 32u);
+    kv.write_kv_u32("nemotron_h_moe.block_count", 3u);
+    kv.write_kv_u32("nemotron_h_moe.embedding_length", H);
+    kv.write_kv_u32_array("nemotron_h_moe.feed_forward_length", {0u, moe_sh_ffn, 0u});
+    kv.write_kv_u32("nemotron_h_moe.attention.head_count", n_hq);
+    kv.write_kv_u32_array("nemotron_h_moe.attention.head_count_kv", {0u, 0u, n_hkv});
+    kv.write_kv_u32("nemotron_h_moe.attention.key_length", D);
+    kv.write_kv_u32("nemotron_h_moe.attention.value_length", D);
+    kv.write_kv_u32("nemotron_h_moe.rope.dimension_count", D);
+    kv.write_kv_f32("nemotron_h_moe.attention.layer_norm_rms_epsilon", 1e-5f);
+    kv.write_kv_u32("nemotron_h_moe.context_length", 256u);
+    kv.write_kv_u32("nemotron_h_moe.vocab_size", V);
+    kv.write_kv_u32("nemotron_h_moe.expert_count", moe_n_exp);
+    kv.write_kv_u32("nemotron_h_moe.expert_used_count", moe_top_k);
+    kv.write_kv_u32("nemotron_h_moe.expert_feed_forward_length", moe_exp_ffn);
+    kv.write_kv_u32("nemotron_h_moe.expert_shared_feed_forward_length", moe_sh_ffn);
+    kv.write_kv_bool("nemotron_h_moe.expert_weights_norm", true);
+    kv.write_kv_f32("nemotron_h_moe.expert_weights_scale", 2.5f);
+    kv.write_kv_u32("nemotron_h_moe.ssm.conv_kernel", ssm_d_conv);
+    kv.write_kv_u32("nemotron_h_moe.ssm.state_size", ssm_d_state);
+    kv.write_kv_u32("nemotron_h_moe.ssm.group_count", ssm_n_groups);
+    kv.write_kv_u32("nemotron_h_moe.ssm.inner_size", d_inner);
+    kv.write_kv_u32("nemotron_h_moe.ssm.time_step_rank", ssm_n_heads);
+    kv.write_kv_string("tokenizer.model", "gpt2");
+    kv.write_kv_string("tokenizer.pre", "llama-bpe");
+    kv.write_kv_string_array("tokenizer.tokens", make_c5_vocab(V));
+    kv.write_kv_string_array("tokenizer.merges", {"t h", "e r"});
+    kv.write_kv_u32("tokenizer.bos_token_id", 0u);
+    kv.write_kv_u32("tokenizer.eos_token_id", 1u);
+    return write_c5_gguf_file(path, kv, tensors);
+}
+
+} // namespace
+
+TEST_CASE("M2 Audit C5 GPU E2E: Toy MuseGlimmerRunner with --elastic-kv downquant, logit cosine >= 0.99, & Graph == NoGraph") {
+    const int dev_id = pick_gpu_device();
+    auto devs = query_hip_device_info();
+    REQUIRE(devs.ok());
+    valinor::core::GpuArch arch = valinor::core::GpuArch::Unknown;
+    for (const auto& d : devs.value()) {
+        if (d.device_id == dev_id) {
+            arch = d.arch;
+            break;
+        }
+    }
+
+    const auto dir = std::filesystem::temp_directory_path() / "valinor_gpu_c5_elastic_kv";
+    std::filesystem::create_directories(dir);
+    const auto gguf_path = dir / "toy_muse_c5_elastic.gguf";
+    REQUIRE_MESSAGE(write_c5_toy_muse_gguf(gguf_path).ok(), "failed writing toy muse gguf");
+
+    // 96-token prompt (6 blocks) + 16 forced decode tokens (total 112 tokens = 7 blocks)
+    std::vector<int32_t> prompt(96u);
+    for (uint32_t i = 0u; i < 96u; ++i) {
+        prompt[i] = static_cast<int32_t>(2u + ((i * 17u + 5u) % 250u));
+    }
+    std::vector<int32_t> dec_inputs(16u);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        dec_inputs[i] = static_cast<int32_t>(10u + ((i * 23u + 3u) % 240u));
+    }
+
+    // 1. Baseline non-elastic F16 runner
+    auto base_runner = make_muse_glimmer_runner();
+    EngineLoadConfig base_cfg{};
+    base_cfg.model_path          = gguf_path;
+    base_cfg.world               = WorldConfig::single_gpu(dev_id, arch);
+    base_cfg.max_ctx             = 256u;
+    base_cfg.max_prefill_chunk   = 64u;
+    base_cfg.kv_k_dtype          = KvDtype::F16;
+    base_cfg.kv_v_dtype          = KvDtype::F16;
+    base_cfg.enable_graphs       = true;
+    base_cfg.capture_full_logits = true;
+    REQUIRE_MESSAGE(base_runner->load(base_cfg).ok(), "baseline MuseGlimmerRunner::load failed");
+
+    auto run_sequence = [&](IModelRunner& r, bool check_hot_loop) -> std::pair<std::vector<float>, RunnerTelemetry> {
+        SamplingConfig greedy{};
+        greedy.temperature = 0.0f;
+        ForwardRequest pre{};
+        pre.seq_id           = 0u;
+        pre.tokens           = prompt;
+        pre.sampling         = greedy;
+        pre.use_prefix_cache = false;
+        auto pr = r.prefill(pre);
+        REQUIRE_MESSAGE(pr.ok(), pr.status().to_string());
+
+        HotLoopGuard::reset_violation_count();
+        for (uint32_t s = 0u; s < dec_inputs.size(); ++s) {
+            HotLoopGuard guard;
+            ForwardRequest dec{};
+            dec.seq_id           = 0u;
+            dec.tokens           = std::span<const int32_t>(&dec_inputs[s], 1u);
+            dec.sampling         = greedy;
+            dec.use_prefix_cache = false;
+            auto dr = r.decode_step(dec);
+            REQUIRE_MESSAGE(dr.ok(), dr.status().to_string());
+            if (check_hot_loop) {
+                CHECK(guard.violation_count() == 0u);
+            }
+        }
+        auto lg = r.get_last_logits_f32();
+        REQUIRE_MESSAGE(lg.ok(), lg.status().to_string());
+        return {std::move(lg.value()), r.telemetry()};
+    };
+
+    const auto [base_logits, base_tel] = run_sequence(*base_runner, true);
+    CHECK(base_tel.elastic_kv_blocks_downquantized == 0u);
+    CHECK(base_tel.elastic_kv_bytes_saved == 0u);
+    CHECK(base_tel.elastic_kv_active_far_blocks == 0u);
+
+    // 2. Elastic KV runner with tight near pool + Graph ON
+    auto ek_runner = make_muse_glimmer_runner();
+    EngineLoadConfig ek_cfg = base_cfg;
+    ek_cfg.elastic_kv = make_elastic_kv_config(KvDtype::F16, KvDtype::F16, 32u).value();
+    ek_cfg.elastic_kv.pressure_trigger_ratio = 0.50f;
+    ek_cfg.elastic_kv.pressure_target_ratio  = 0.30f;
+    REQUIRE_MESSAGE(ek_runner->load(ek_cfg).ok(), "elastic MuseGlimmerRunner::load failed");
+
+    const auto [ek_graph_logits, ek_graph_tel] = run_sequence(*ek_runner, true);
+    CHECK(ek_graph_tel.elastic_kv_blocks_downquantized > 0u);
+    CHECK(ek_graph_tel.elastic_kv_bytes_saved > 0u);
+    CHECK(ek_graph_tel.elastic_kv_active_far_blocks > 0u);
+    CHECK(ek_graph_tel.elastic_kv_pressure_events >= 1u);
+    CHECK(ek_graph_tel.graph_captures >= 1u);
+    CHECK(ek_graph_tel.graph_hits >= 10u);
+    CHECK(ek_graph_tel.hot_loop_violations == 0u);
+
+    const double cos = cosine_similarity(base_logits, ek_graph_logits);
+    CHECK_MESSAGE(cos >= 0.99, "Muse Elastic KV vs F16 baseline logit cosine=" << cos);
+
+    // 3. Same Elastic KV runner with --no-graphs must be BIT-IDENTICAL to Graph ON!
+    ek_runner->set_graphs_enabled(false);
+    ek_runner->clear_kv();
+    const auto [ek_nograph_logits, ek_nograph_tel] = run_sequence(*ek_runner, true);
+    CHECK(ek_nograph_tel.elastic_kv_blocks_downquantized > 0u);
+    CHECK(ek_nograph_tel.elastic_kv_active_far_blocks > 0u);
+    REQUIRE(ek_graph_logits.size() == ek_nograph_logits.size());
+    CHECK(std::memcmp(ek_graph_logits.data(), ek_nograph_logits.data(),
+                      ek_graph_logits.size() * sizeof(float)) == 0);
+}
+
+TEST_CASE("M2 Audit C5 GPU E2E: Toy NemotronHMoeRunner with --elastic-kv downquant, logit cosine >= 0.99, Graph==NoGraph & Zero HotLoop Violations") {
+    const int dev_id = pick_gpu_device();
+    auto devs = query_hip_device_info();
+    REQUIRE(devs.ok());
+    valinor::core::GpuArch arch = valinor::core::GpuArch::Unknown;
+    for (const auto& d : devs.value()) {
+        if (d.device_id == dev_id) {
+            arch = d.arch;
+            break;
+        }
+    }
+
+    const auto dir = std::filesystem::temp_directory_path() / "valinor_gpu_c5_elastic_kv";
+    std::filesystem::create_directories(dir);
+    const auto gguf_path = dir / "toy_cascade3_c5_elastic.gguf";
+    REQUIRE_MESSAGE(write_c5_toy_cascade3_gguf(gguf_path).ok(), "failed writing toy cascade3 gguf");
+
+    std::vector<int32_t> prompt(96u);
+    for (uint32_t i = 0u; i < 96u; ++i) {
+        prompt[i] = static_cast<int32_t>(2u + ((i * 19u + 7u) % 250u));
+    }
+    std::vector<int32_t> dec_inputs(16u);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        dec_inputs[i] = static_cast<int32_t>(12u + ((i * 29u + 1u) % 240u));
+    }
+
+    // 1. Baseline non-elastic F16 Cascade-3 runner
+    auto base_runner = make_nemotron_h_moe_runner();
+    EngineLoadConfig base_cfg{};
+    base_cfg.model_path          = gguf_path;
+    base_cfg.world               = WorldConfig::single_gpu(dev_id, arch);
+    base_cfg.max_ctx             = 256u;
+    base_cfg.max_prefill_chunk   = 64u;
+    base_cfg.kv_k_dtype          = KvDtype::F16;
+    base_cfg.kv_v_dtype          = KvDtype::F16;
+    base_cfg.enable_graphs       = true;
+    base_cfg.capture_full_logits = true;
+    REQUIRE_MESSAGE(base_runner->load(base_cfg).ok(), "baseline NemotronHMoeRunner::load failed");
+
+    auto run_sequence = [&](IModelRunner& r) -> std::pair<std::vector<float>, RunnerTelemetry> {
+        SamplingConfig greedy{};
+        greedy.temperature = 0.0f;
+        ForwardRequest pre{};
+        pre.seq_id           = 0u;
+        pre.tokens           = prompt;
+        pre.sampling         = greedy;
+        pre.use_prefix_cache = false;
+        auto pr = r.prefill(pre);
+        REQUIRE_MESSAGE(pr.ok(), pr.status().to_string());
+
+        HotLoopGuard::reset_violation_count();
+        for (uint32_t s = 0u; s < dec_inputs.size(); ++s) {
+            HotLoopGuard guard;
+            ForwardRequest dec{};
+            dec.seq_id           = 0u;
+            dec.tokens           = std::span<const int32_t>(&dec_inputs[s], 1u);
+            dec.sampling         = greedy;
+            dec.use_prefix_cache = false;
+            auto dr = r.decode_step(dec);
+            REQUIRE_MESSAGE(dr.ok(), dr.status().to_string());
+            CHECK(guard.violation_count() == 0u);
+        }
+        auto lg = r.get_last_logits_f32();
+        REQUIRE_MESSAGE(lg.ok(), lg.status().to_string());
+        return {std::move(lg.value()), r.telemetry()};
+    };
+
+    const auto [base_logits, base_tel] = run_sequence(*base_runner);
+    CHECK(base_tel.elastic_kv_blocks_downquantized == 0u);
+    CHECK(base_tel.elastic_kv_bytes_saved == 0u);
+    CHECK(base_tel.elastic_kv_active_far_blocks == 0u);
+
+    // 2. Elastic KV Cascade-3 runner (Mamba-2 + MoE + Elastic NoPE GQA Attention) with Graph ON
+    auto ek_runner = make_nemotron_h_moe_runner();
+    EngineLoadConfig ek_cfg = base_cfg;
+    ek_cfg.elastic_kv = make_elastic_kv_config(KvDtype::F16, KvDtype::F16, 32u).value();
+    ek_cfg.elastic_kv.pressure_trigger_ratio = 0.50f;
+    ek_cfg.elastic_kv.pressure_target_ratio  = 0.30f;
+    REQUIRE_MESSAGE(ek_runner->load(ek_cfg).ok(), "elastic NemotronHMoeRunner::load failed");
+
+    const auto [ek_graph_logits, ek_graph_tel] = run_sequence(*ek_runner);
+    CHECK(ek_graph_tel.elastic_kv_blocks_downquantized > 0u);
+    CHECK(ek_graph_tel.elastic_kv_bytes_saved > 0u);
+    CHECK(ek_graph_tel.elastic_kv_active_far_blocks > 0u);
+    CHECK(ek_graph_tel.elastic_kv_pressure_events >= 1u);
+    CHECK(ek_graph_tel.graph_captures >= 1u);
+    CHECK(ek_graph_tel.graph_hits >= 10u);
+    CHECK(ek_graph_tel.hot_loop_violations == 0u);
+
+    const double cos = cosine_similarity(base_logits, ek_graph_logits);
+    CHECK_MESSAGE(cos >= 0.99, "Cascade-3 Elastic KV vs F16 baseline logit cosine=" << cos);
+
+    // 3. Same Elastic KV runner with --no-graphs must be BIT-IDENTICAL to Graph ON!
+    ek_runner->set_graphs_enabled(false);
+    ek_runner->clear_kv();
+    const auto [ek_nograph_logits, ek_nograph_tel] = run_sequence(*ek_runner);
+    CHECK(ek_nograph_tel.elastic_kv_blocks_downquantized > 0u);
+    CHECK(ek_nograph_tel.elastic_kv_active_far_blocks > 0u);
+    REQUIRE(ek_graph_logits.size() == ek_nograph_logits.size());
+    CHECK(std::memcmp(ek_graph_logits.data(), ek_nograph_logits.data(),
+                      ek_graph_logits.size() * sizeof(float)) == 0);
+}

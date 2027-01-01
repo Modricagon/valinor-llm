@@ -532,6 +532,7 @@ core::Result<kernels::WeightTensor> repack_col_sharded_to_host(
 } // namespace
 
 MuseGlimmerRunner::~MuseGlimmerRunner() {
+    kv_manager_.set_full_block_evict_callback(nullptr);
     if (loaded_) {
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
         (void)tp_world_.synchronize_all();
@@ -694,6 +695,15 @@ core::Status MuseGlimmerRunner::emit_loop_conditioning_before_step(
 }
 
 core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
+    if (auto st = cfg.elastic_kv.validate(); !st.ok()) {
+        return st;
+    }
+    if (cfg.elastic_kv.enabled &&
+        (cfg.elastic_kv.near_k_dtype != cfg.kv_k_dtype || cfg.elastic_kv.near_v_dtype != cfg.kv_v_dtype)) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "MuseGlimmerRunner::load: elastic_kv near K/V dtypes must match kv_k_dtype/kv_v_dtype");
+    }
 #if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
     (void)cfg;
     return core::Status::Error(
@@ -1011,12 +1021,47 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
                       : (max_parallel_slots_ * swa_base_ring + kv_cfg.swa_extra_ring_blocks + 4u))
             : 0u;
 
+    uint32_t n_full_kv_layers = 0u;
+    for (uint32_t l = 0u; l < total_kv_slots; ++l) {
+        if (!kv_cfg.is_layer_swa(l)) {
+            ++n_full_kv_layers;
+        }
+    }
+    if (cfg.elastic_kv.enabled && kv_cfg.has_full_layers()) {
+        const auto eplan = kv::plan_elastic_kv_pool_blocks(
+            cfg.elastic_kv, kv_cfg.total_full_blocks, sp.max_ctx, max_parallel_slots_);
+        kv_cfg.total_full_blocks     = eplan.near_full_blocks;
+        kv_cfg.total_far_full_blocks = eplan.far_full_blocks;
+        kv_cfg.far_k_dtype           = cfg.elastic_kv.far_k_dtype;
+        kv_cfg.far_v_dtype           = cfg.elastic_kv.far_v_dtype;
+    }
+
     auto kv_mgr_res = kv::PagedKvManager::create(kv_cfg);
     if (!kv_mgr_res.ok()) {
         return kv_mgr_res.status();
     }
     kv_manager_ = std::move(kv_mgr_res.value());
+    if (cfg.elastic_kv.enabled && kv_cfg.has_full_layers()) {
+        auto ect_res = kv::ElasticKvController::create(
+            cfg.elastic_kv,
+            kv_cfg.total_full_blocks,
+            n_full_kv_layers,
+            sp.n_head_kv,
+            sp.head_dim);
+        if (!ect_res.ok()) {
+            return ect_res.status();
+        }
+        elastic_kv_ctrl_ = std::move(ect_res.value());
+    } else {
+        elastic_kv_ctrl_ = kv::ElasticKvController{};
+    }
     prefix_tree_.attach_kv_manager(&kv_manager_);
+    if (elastic_kv_ctrl_.enabled()) {
+        kv_manager_.set_full_block_evict_callback([this](int32_t bid) {
+            prefix_tree_.on_block_evicted(bid);
+            elastic_kv_ctrl_.on_near_block_reset(bid);
+        });
+    }
 
     // Record drafter tap layers
     tap_layer_to_slot_.clear();
@@ -1243,6 +1288,18 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
                         max_fa2_scratch,
                         kernels::paged_attention_batched_required_scratch_bytes(
                             t_chk, rs.kv_assign.q_head_count, sp.head_dim, hint, 0u));
+                    if (elastic_kv_ctrl_.enabled() && !is_swa) {
+                        if (t_chk <= 16u) {
+                            max_fa2_scratch = std::max(
+                                max_fa2_scratch,
+                                kv::elastic_kv_attention_required_scratch_bytes(
+                                    t_chk, rs.kv_assign.q_head_count, sp.head_dim, hint, 0u));
+                        }
+                        max_fa2_scratch = std::max(
+                            max_fa2_scratch,
+                            kv::elastic_kv_attention_batched_required_scratch_bytes(
+                                t_chk, rs.kv_assign.q_head_count, sp.head_dim, hint, 0u));
+                    }
                 }
                 const uint32_t wgp_cnt = kernels::query_paged_attention_device_wgp_count(rs.device_id);
                 const bool     is_swa  = sp.sliding_window_pattern[l];
@@ -1342,6 +1399,16 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         scratch_b += align_up_256(
             static_cast<uint64_t>(runtime::kMaxParallelSlots) *
             sizeof(runtime::BatchSlotSampleMeta)); // batch_sample_meta_dev
+        const uint32_t elastic_pairs_cap = elastic_kv_ctrl_.enabled()
+                                               ? std::max<uint32_t>(1u, kv_cfg.total_full_blocks)
+                                               : 0u;
+        const uint64_t elastic_pairs_b   = elastic_kv_ctrl_.enabled()
+                                               ? align_up_256(static_cast<uint64_t>(elastic_pairs_cap) *
+                                                              sizeof(kv::ElasticBlockPair))
+                                               : 0ull;
+        if (elastic_pairs_b > 0ull) {
+            scratch_b += elastic_pairs_b; // elastic_pairs_dev (0 B when disabled!)
+        }
 
         const uint64_t rank_dyn_req =
             cfg.dynamic_pool_bytes + ((r == 0u) ? cfg.rank0_dynamic_pool_extra_bytes : 0ull);
@@ -1539,11 +1606,14 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
             sizeof(kernels::KvCompactLayerDesc));
         auto p_bsm   = alloc_s(
             static_cast<uint64_t>(runtime::kMaxParallelSlots) * sizeof(runtime::BatchSlotSampleMeta));
+        auto p_ep    = elastic_kv_ctrl_.enabled()
+                           ? alloc_s(elastic_pairs_b)
+                           : core::Result<void*>(static_cast<void*>(nullptr));
 
         if (!p_res.ok() || !p_lent.ok() || !p_hn.ok() || !p_q.ok() || !p_k.ok() || !p_v.ok() || !p_g.ok() ||
             !p_ao.ok() || !p_sub.ok() || !p_sub_f.ok() || !p_lq8.ok() || !p_ffn.ok() || !p_log.ok() || !p_gs.ok() || !p_fs.ok() ||
             !p_vs.ok() || !p_pslab.ok() || !p_vmeta.ok() ||
-            !p_gm.ok() || !p_hist.ok() || !p_cs.ok() || !p_cl.ok() || !p_bsm.ok()) {
+            !p_gm.ok() || !p_hist.ok() || !p_cs.ok() || !p_cl.ok() || !p_bsm.ok() || !p_ep.ok()) {
             return core::Status::Error(core::ErrorCode::OutOfMemory, "failed to reserve ActivationScratch buffers");
         }
 
@@ -1611,6 +1681,8 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         rs.compact_slots_dev     = static_cast<int32_t*>(p_cs.value());
         rs.compact_layers_dev    = static_cast<kernels::KvCompactLayerDesc*>(p_cl.value());
         rs.batch_sample_meta_dev = static_cast<runtime::BatchSlotSampleMeta*>(p_bsm.value());
+        rs.elastic_pairs_dev      = static_cast<kv::ElasticBlockPair*>(p_ep.value());
+        rs.elastic_pairs_capacity = elastic_pairs_cap;
         if (rs.kv_pools.num_layers() > 0u) {
             std::vector<kernels::KvCompactLayerDesc> layer_descs(rs.kv_pools.num_layers());
             const uint32_t swa_ring = kv_manager_.config().swa_ring_blocks();
@@ -1726,6 +1798,18 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         if (!ev_m.ok()) return ev_m.status();
         rs.meta_upload_done_event = std::move(ev_m.value());
         rs.meta_upload_pending    = false;
+
+        if (elastic_kv_ctrl_.enabled()) {
+            auto ep_pin = runtime::HipPinnedBuffer::allocate(
+                static_cast<size_t>(elastic_pairs_cap) * sizeof(kv::ElasticBlockPair));
+            if (!ep_pin.ok()) return ep_pin.status();
+            rs.elastic_pairs_pinned = std::move(ep_pin.value());
+
+            auto ev_e = runtime::HipEvent::create(rs.device_id, false);
+            if (!ev_e.ok()) return ev_e.status();
+            rs.elastic_upload_done_event = std::move(ev_e.value());
+            rs.elastic_upload_pending    = false;
+        }
 
         // Allocate DENSE_HOST_STREAM pinned FFN storage + dedicated SDMA transfer stream & events
         if (host_ffn_total_b > 0ull) {
@@ -2671,16 +2755,24 @@ core::Status MuseGlimmerRunner::record_single_gpu_forward(
         // For short KV (<= 512), 1-split 1-head/WG k_paged_fa2_decode_wmma (32 WGs x 4 waves) eliminates
         // k_paged_fa2_merge + inter-kernel barrier across all 52 layers (keyed into graph_aux bit 3!).
         const uint32_t fa2_bkt  = wmma_fa2_kv_bucket(T, n_kv);
-        ain.max_n_kv_hint       = (T >= 8u && T <= 16u)
-                                      ? wmma_fa2_bucket_hint(fa2_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window)
-                                      : ((T <= 16u) ? spec_.max_ctx : 0u);
+        ain.max_n_kv_hint       = (kvp.far_k_pool_dev != nullptr)
+                                      ? ((T <= 16u) ? spec_.max_ctx : 0u)
+                                      : ((T >= 8u && T <= 16u)
+                                             ? wmma_fa2_bucket_hint(fa2_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window)
+                                             : ((T <= 16u) ? spec_.max_ctx : 0u));
         ain.split_k_override    = gemm_split_k_override_;
-        ain.fa2_splits_override = select_wmma_fa2_splits_for_bucket(
-            T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window, rs.device_id);
+        ain.fa2_splits_override = (kvp.far_k_pool_dev != nullptr)
+                                      ? 0u
+                                      : select_wmma_fa2_splits_for_bucket(
+                                            T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window, rs.device_id);
         ain.lora_hook           = load_cfg_.lora_hook;
         ain.profiler            = prof;
         ain.x_fp8_prequant      = fuse_qkvg ? fused_x_fp8 : nullptr;
         ain.sx_tok_prequant     = fuse_qkvg ? fused_sx_tok : nullptr;
+        ain.far_k_pool_dev      = kvp.far_k_pool_dev;
+        ain.far_v_pool_dev      = kvp.far_v_pool_dev;
+        ain.far_k_dtype         = load_cfg_.elastic_kv.far_k_dtype;
+        ain.far_v_dtype         = load_cfg_.elastic_kv.far_v_dtype;
 
         if (auto st = emit_loop_conditioning_before_step(rs, stream, s, T, &sv); !st.ok()) {
             return st;
@@ -3303,16 +3395,24 @@ core::Status MuseGlimmerRunner::execute_single_gpu_staged_forward(
         ain.n_kv                = n_kv;
         ain.pos_base            = pos_base;
         const uint32_t fa2_bkt  = wmma_fa2_kv_bucket(T, n_kv);
-        ain.max_n_kv_hint       = (T >= 8u && T <= 16u)
-                                      ? wmma_fa2_bucket_hint(fa2_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window)
-                                      : ((T <= 16u) ? spec_.max_ctx : 0u);
+        ain.max_n_kv_hint       = (kvp.far_k_pool_dev != nullptr)
+                                      ? ((T <= 16u) ? spec_.max_ctx : 0u)
+                                      : ((T >= 8u && T <= 16u)
+                                             ? wmma_fa2_bucket_hint(fa2_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window)
+                                             : ((T <= 16u) ? spec_.max_ctx : 0u));
         ain.split_k_override    = gemm_split_k_override_;
-        ain.fa2_splits_override = select_wmma_fa2_splits_for_bucket(
-            T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window, rs.device_id);
+        ain.fa2_splits_override = (kvp.far_k_pool_dev != nullptr)
+                                      ? 0u
+                                      : select_wmma_fa2_splits_for_bucket(
+                                            T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window, rs.device_id);
         ain.lora_hook           = load_cfg_.lora_hook;
         ain.profiler            = prof;
         ain.x_fp8_prequant      = fuse_qkvg ? fused_x_fp8 : nullptr;
         ain.sx_tok_prequant     = fuse_qkvg ? fused_sx_tok : nullptr;
+        ain.far_k_pool_dev      = kvp.far_k_pool_dev;
+        ain.far_v_pool_dev      = kvp.far_v_pool_dev;
+        ain.far_k_dtype         = load_cfg_.elastic_kv.far_k_dtype;
+        ain.far_v_dtype         = load_cfg_.elastic_kv.far_v_dtype;
 
         if (auto lcst = emit_loop_conditioning_before_step(rs, st, s, T, &sv); !lcst.ok()) {
             return lcst;
@@ -3963,16 +4063,24 @@ core::Status MuseGlimmerRunner::execute_single_gpu_tail_staged_prefill(
         ain.n_kv                = n_kv;
         ain.pos_base            = pos_base;
         const uint32_t fa2_bkt  = wmma_fa2_kv_bucket(T, n_kv);
-        ain.max_n_kv_hint       = (T >= 8u && T <= 16u)
-                                      ? wmma_fa2_bucket_hint(fa2_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window)
-                                      : ((T <= 16u) ? spec_.max_ctx : 0u);
+        ain.max_n_kv_hint       = (kvp.far_k_pool_dev != nullptr)
+                                      ? ((T <= 16u) ? spec_.max_ctx : 0u)
+                                      : ((T >= 8u && T <= 16u)
+                                             ? wmma_fa2_bucket_hint(fa2_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window)
+                                             : ((T <= 16u) ? spec_.max_ctx : 0u));
         ain.split_k_override    = gemm_split_k_override_;
-        ain.fa2_splits_override = select_wmma_fa2_splits_for_bucket(
-            T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window, rs.device_id);
+        ain.fa2_splits_override = (kvp.far_k_pool_dev != nullptr)
+                                      ? 0u
+                                      : select_wmma_fa2_splits_for_bucket(
+                                            T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window, rs.device_id);
         ain.lora_hook           = load_cfg_.lora_hook;
         ain.profiler            = prof;
         ain.x_fp8_prequant      = fuse_qkvg ? fused_x_fp8 : nullptr;
         ain.sx_tok_prequant     = fuse_qkvg ? fused_sx_tok : nullptr;
+        ain.far_k_pool_dev      = kvp.far_k_pool_dev;
+        ain.far_v_pool_dev      = kvp.far_v_pool_dev;
+        ain.far_k_dtype         = load_cfg_.elastic_kv.far_k_dtype;
+        ain.far_v_dtype         = load_cfg_.elastic_kv.far_v_dtype;
 
         if (auto lcst = emit_loop_conditioning_before_step(rs, stream, s, T, &sv); !lcst.ok()) {
             return lcst;
@@ -4757,14 +4865,22 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                             ain.T                   = T;
                             ain.n_kv                = n_kv_total;
                             ain.pos_base            = start_pos;
-                            ain.max_n_kv_hint       = (T >= 8u && T <= 16u)
-                                                          ? wmma_fa2_bucket_hint(fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window)
-                                                          : spec_.max_ctx;
+                            ain.max_n_kv_hint       = (kvp.far_k_pool_dev != nullptr)
+                                                          ? spec_.max_ctx
+                                                          : ((T >= 8u && T <= 16u)
+                                                                 ? wmma_fa2_bucket_hint(fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window)
+                                                                 : spec_.max_ctx);
                             ain.split_k_override    = gemm_split_k_override_;
-                            ain.fa2_splits_override = select_wmma_fa2_splits_for_bucket(
-                                T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window, rs.device_id);
+                            ain.fa2_splits_override = (kvp.far_k_pool_dev != nullptr)
+                                                          ? 0u
+                                                          : select_wmma_fa2_splits_for_bucket(
+                                                                T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window, rs.device_id);
                             ain.lora_hook           = load_cfg_.lora_hook;
                             ain.profiler            = nullptr;
+                            ain.far_k_pool_dev      = kvp.far_k_pool_dev;
+                            ain.far_v_pool_dev      = kvp.far_v_pool_dev;
+                            ain.far_k_dtype         = load_cfg_.elastic_kv.far_k_dtype;
+                            ain.far_v_dtype         = load_cfg_.elastic_kv.far_v_dtype;
                             const uint32_t attn_phase = static_cast<uint32_t>(2u * s + 1u);
                             const bool fuse_attn_epilogue =
                                 use_tp_fp16 && (load_cfg_.lora_hook == nullptr) && layer.attn.has_local_work() &&
@@ -5050,14 +5166,22 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                             ain.T                   = T;
                             ain.n_kv                = n_kv_total;
                             ain.pos_base            = start_pos;
-                            ain.max_n_kv_hint       = (T >= 8u && T <= 16u)
-                                                          ? wmma_fa2_bucket_hint(fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window)
-                                                          : ((T <= 16u) ? spec_.max_ctx : 0u);
+                            ain.max_n_kv_hint       = (kvp.far_k_pool_dev != nullptr)
+                                                          ? ((T <= 16u) ? spec_.max_ctx : 0u)
+                                                          : ((T >= 8u && T <= 16u)
+                                                                 ? wmma_fa2_bucket_hint(fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window)
+                                                                 : ((T <= 16u) ? spec_.max_ctx : 0u));
                             ain.split_k_override    = gemm_split_k_override_;
-                            ain.fa2_splits_override = select_wmma_fa2_splits_for_bucket(
-                                T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window, rs.device_id);
+                            ain.fa2_splits_override = (kvp.far_k_pool_dev != nullptr)
+                                                          ? 0u
+                                                          : select_wmma_fa2_splits_for_bucket(
+                                                                T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window, rs.device_id);
                             ain.lora_hook           = load_cfg_.lora_hook;
                             ain.profiler            = rprof;
+                            ain.far_k_pool_dev      = kvp.far_k_pool_dev;
+                            ain.far_v_pool_dev      = kvp.far_v_pool_dev;
+                            ain.far_k_dtype         = load_cfg_.elastic_kv.far_k_dtype;
+                            ain.far_v_dtype         = load_cfg_.elastic_kv.far_v_dtype;
 
                             const uint32_t attn_phase = static_cast<uint32_t>(2u * s + 1u);
                             const bool fuse_attn_q8 =
@@ -5464,14 +5588,22 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                     ain.T                = T;
                     ain.n_kv             = n_kv_total;
                     ain.pos_base         = start_pos;
-                    ain.max_n_kv_hint       = (T >= 8u && T <= 16u)
-                                                  ? wmma_fa2_bucket_hint(fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window)
-                                                  : ((T <= 16u) ? spec_.max_ctx : 0u);
+                    ain.max_n_kv_hint       = (kvp.far_k_pool_dev != nullptr)
+                                                  ? ((T <= 16u) ? spec_.max_ctx : 0u)
+                                                  : ((T >= 8u && T <= 16u)
+                                                         ? wmma_fa2_bucket_hint(fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window)
+                                                         : ((T <= 16u) ? spec_.max_ctx : 0u));
                     ain.split_k_override    = gemm_split_k_override_;
-                    ain.fa2_splits_override = select_wmma_fa2_splits_for_bucket(
-                        T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window, rs.device_id);
+                    ain.fa2_splits_override = (kvp.far_k_pool_dev != nullptr)
+                                                  ? 0u
+                                                  : select_wmma_fa2_splits_for_bucket(
+                                                        T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window, rs.device_id);
                     ain.lora_hook           = load_cfg_.lora_hook;
-                    ain.profiler         = rprof;
+                    ain.profiler            = rprof;
+                    ain.far_k_pool_dev      = kvp.far_k_pool_dev;
+                    ain.far_v_pool_dev      = kvp.far_v_pool_dev;
+                    ain.far_k_dtype         = load_cfg_.elastic_kv.far_k_dtype;
+                    ain.far_v_dtype         = load_cfg_.elastic_kv.far_v_dtype;
                     const bool fuse_attn_q8 =
                         use_tp_q8 && (load_cfg_.lora_hook == nullptr) && layer.attn.has_local_work();
                     kernels::GemmPeerPushQ8 attn_qp8{};
@@ -5823,14 +5955,22 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                         ain.T                = T;
                         ain.n_kv             = n_kv_total;
                         ain.pos_base         = start_pos;
-                        ain.max_n_kv_hint       = (T >= 8u && T <= 16u)
-                                                      ? wmma_fa2_bucket_hint(fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window)
-                                                      : ((T <= 16u) ? spec_.max_ctx : 0u);
+                        ain.max_n_kv_hint       = (kvp.far_k_pool_dev != nullptr)
+                                                      ? ((T <= 16u) ? spec_.max_ctx : 0u)
+                                                      : ((T >= 8u && T <= 16u)
+                                                             ? wmma_fa2_bucket_hint(fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window)
+                                                             : ((T <= 16u) ? spec_.max_ctx : 0u));
                         ain.split_k_override    = gemm_split_k_override_;
-                        ain.fa2_splits_override = select_wmma_fa2_splits_for_bucket(
-                            T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window, rs.device_id);
+                        ain.fa2_splits_override = (kvp.far_k_pool_dev != nullptr)
+                                                      ? 0u
+                                                      : select_wmma_fa2_splits_for_bucket(
+                                                            T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window, rs.device_id);
                         ain.lora_hook           = load_cfg_.lora_hook;
-                        ain.profiler         = rprof;
+                        ain.profiler            = rprof;
+                        ain.far_k_pool_dev      = kvp.far_k_pool_dev;
+                        ain.far_v_pool_dev      = kvp.far_v_pool_dev;
+                        ain.far_k_dtype         = load_cfg_.elastic_kv.far_k_dtype;
+                        ain.far_v_dtype         = load_cfg_.elastic_kv.far_v_dtype;
                         if (auto lcst = emit_loop_conditioning_before_step(rs, strm, s, T); !lcst.ok()) {
                             return lcst;
                         }
@@ -6165,6 +6305,10 @@ core::Status MuseGlimmerRunner::record_single_gpu_batch_decode(
         ain.fa2_splits_override = 0u;
         ain.lora_hook           = load_cfg_.lora_hook;
         ain.profiler            = prof;
+        ain.far_k_pool_dev      = kvp.far_k_pool_dev;
+        ain.far_v_pool_dev      = kvp.far_v_pool_dev;
+        ain.far_k_dtype         = load_cfg_.elastic_kv.far_k_dtype;
+        ain.far_v_dtype         = load_cfg_.elastic_kv.far_v_dtype;
 
         if (auto st = emit_loop_conditioning_before_step(rs, stream, s, B); !st.ok()) {
             return st;
@@ -6239,9 +6383,110 @@ core::Status MuseGlimmerRunner::record_single_gpu_batch_decode(
 #endif
 }
 
+core::Status MuseGlimmerRunner::maybe_run_elastic_kv_downquant() {
+    if (!elastic_kv_ctrl_.enabled()) {
+        return core::Status::Ok();
+    }
+    auto ops_res = elastic_kv_ctrl_.plan_downquant_batch(kv_manager_);
+    if (!ops_res.ok()) {
+        return ops_res.status();
+    }
+    const auto& ops = ops_res.value();
+    if (ops.empty()) {
+        return core::Status::Ok();
+    }
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    const uint32_t num_pairs  = static_cast<uint32_t>(ops.size());
+    const size_t   pair_bytes = static_cast<size_t>(num_pairs) * sizeof(kv::ElasticBlockPair);
+    const bool     in_place   = (load_cfg_.elastic_kv.mode == kv::ElasticKvMode::InPlace);
+
+    auto launch_st = tp_world_.parallel_for_ranks([&](uint32_t r) -> core::Status {
+        auto& rs     = ranks_[r];
+        auto& stream = tp_world_.stream(r);
+        if (rs.kv_assign.kv_head_count == 0u) {
+            return core::Status::Ok();
+        }
+        if (rs.elastic_pairs_dev == nullptr || !rs.elastic_pairs_pinned.valid() ||
+            rs.elastic_pairs_capacity < num_pairs) {
+            return core::Status::Error(
+                core::ErrorCode::InternalError,
+                "MuseGlimmerRunner: Elastic KV staging buffer not initialized or too small");
+        }
+        auto guard = runtime::HipDeviceGuard::make(rs.device_id);
+        if (!guard.ok()) {
+            return guard.status();
+        }
+        if (rs.elastic_upload_pending) {
+            if (auto w = rs.elastic_upload_done_event.synchronize(); !w.ok()) {
+                return w;
+            }
+            rs.elastic_upload_pending = false;
+        }
+        auto* h_pairs = rs.elastic_pairs_pinned.host_as<kv::ElasticBlockPair>();
+        for (uint32_t i = 0u; i < num_pairs; ++i) {
+            h_pairs[i].src_block = ops[i].src_block;
+            h_pairs[i].dst_block = ops[i].dst_block;
+        }
+        const hipError_t err = hipMemcpyAsync(
+            rs.elastic_pairs_dev,
+            h_pairs,
+            pair_bytes,
+            hipMemcpyHostToDevice,
+            stream.native_handle());
+        if (err != hipSuccess) {
+            return runtime::hip_error_status(
+                err, "MuseGlimmerRunner: hipMemcpyAsync(elastic_pairs)", rs.device_id);
+        }
+        if (auto re = rs.elastic_upload_done_event.record(stream); !re.ok()) {
+            return re;
+        }
+        rs.elastic_upload_pending = true;
+
+        for (uint32_t l = 0u; l < rs.kv_pools.num_layers(); ++l) {
+            const auto& kvp = rs.kv_pools.layer(l);
+            if (kvp.is_swa) {
+                continue;
+            }
+            kv::ElasticKvDownquantParams dp{};
+            dp.near_k_pool  = kvp.k_pool_dev;
+            dp.near_v_pool  = kvp.v_pool_dev;
+            dp.far_k_pool   = in_place ? kvp.k_pool_dev : kvp.far_k_pool_dev;
+            dp.far_v_pool   = in_place ? kvp.v_pool_dev : kvp.far_v_pool_dev;
+            dp.pairs_dev    = rs.elastic_pairs_dev;
+            dp.num_pairs    = num_pairs;
+            dp.n_head_kv    = rs.kv_assign.kv_head_count;
+            dp.head_dim     = spec_.head_dim;
+            dp.near_k_dtype = load_cfg_.kv_k_dtype;
+            dp.near_v_dtype = load_cfg_.kv_v_dtype;
+            dp.far_k_dtype  = load_cfg_.elastic_kv.far_k_dtype;
+            dp.far_v_dtype  = load_cfg_.elastic_kv.far_v_dtype;
+            dp.in_place     = in_place;
+            if (auto st = kv::launch_elastic_kv_downquant(stream, dp); !st.ok()) {
+                return st;
+            }
+        }
+        return core::Status::Ok();
+    });
+    if (!launch_st.ok()) {
+        elastic_kv_ctrl_.abort_downquant_batch(kv_manager_, ops);
+        return launch_st;
+    }
+    return elastic_kv_ctrl_.commit_downquant_batch(kv_manager_, ops);
+#else
+    elastic_kv_ctrl_.abort_downquant_batch(kv_manager_, ops);
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedHardware, "Elastic KV downquant requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
 core::Result<kv::SlotAllocationResult> MuseGlimmerRunner::allocate_slots_with_pin_reclaim(
     uint32_t seq_id,
     uint32_t n_tokens) {
+    if (elastic_kv_ctrl_.enabled()) {
+        if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
+            return dq;
+        }
+    }
     auto alloc = kv_manager_.allocate_slots(seq_id, n_tokens);
     if (alloc.ok() || alloc.error_code() != core::ErrorCode::OutOfMemory) {
         return alloc;
@@ -6409,12 +6654,21 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
                 ++ubatch_fit_invocations_;
             }
         }
-        const uint32_t chunk         = kv_manager_.config().max_safe_prefill_chunk(
-            cursor, std::min<uint32_t>(max_lim, rem_seg));
+        uint32_t req_chunk           = std::min<uint32_t>(max_lim, rem_seg);
+        if (elastic_kv_ctrl_.enabled() && kv_manager_.config().has_far_full_pool()) {
+            if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
+                return dq;
+            }
+            const uint32_t avail_near =
+                kv_manager_.stats().free_full_blocks + kv_manager_.reclaimable_full_blocks();
+            req_chunk = kv::compute_elastic_kv_prefill_chunk(req_chunk, avail_near);
+        }
+        const uint32_t chunk         = kv_manager_.config().max_safe_prefill_chunk(cursor, req_chunk);
         const bool is_last_chunk     = (cursor + chunk == total_len);
         const bool use_fused_hdr     =
             is_last_chunk && can_fuse_hdr &&
             (chunk + hdr_len <= max_lim) &&
+            (!elastic_kv_ctrl_.enabled() || (chunk + hdr_len <= req_chunk)) &&
             (kv_manager_.config().max_safe_prefill_chunk(cursor, chunk + hdr_len) == chunk + hdr_len);
         const uint32_t exec_chunk    = use_fused_hdr ? (chunk + hdr_len) : chunk;
         const bool skip_non_tail_tap = !in_tail && (load_cfg_.spec_skip_prefill_taps || do_evict);
@@ -6506,6 +6760,11 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
         }
         if (max_parallel_slots_ > 1u && !is_last_chunk) {
             (void)kv_manager_.trim_expired_swa_blocks(req.seq_id);
+        }
+        if (elastic_kv_ctrl_.enabled()) {
+            if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
+                return dq;
+            }
         }
 
         if (capture_this_chunk && drafter_wants_taps) {
@@ -6701,12 +6960,21 @@ core::Result<PrefillSliceOutput> MuseGlimmerRunner::prefill_slice(const PrefillS
                 ++ubatch_fit_invocations_;
             }
         }
-        const uint32_t chunk = kv_manager_.config().max_safe_prefill_chunk(
-            cursor, std::min<uint32_t>(max_lim, rem_seg));
+        uint32_t req_chunk   = std::min<uint32_t>(max_lim, rem_seg);
+        if (elastic_kv_ctrl_.enabled() && kv_manager_.config().has_far_full_pool()) {
+            if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
+                return dq;
+            }
+            const uint32_t avail_near =
+                kv_manager_.stats().free_full_blocks + kv_manager_.reclaimable_full_blocks();
+            req_chunk = kv::compute_elastic_kv_prefill_chunk(req_chunk, avail_near);
+        }
+        const uint32_t chunk = kv_manager_.config().max_safe_prefill_chunk(cursor, req_chunk);
         const bool is_last_overall = (cursor + chunk == total_len);
         const bool use_fused_hdr   =
             is_last_overall && can_fuse_hdr &&
             (chunk + hdr_len <= max_lim) &&
+            (!elastic_kv_ctrl_.enabled() || (chunk + hdr_len <= req_chunk)) &&
             (kv_manager_.config().max_safe_prefill_chunk(cursor, chunk + hdr_len) == chunk + hdr_len);
         const uint32_t exec_chunk    = use_fused_hdr ? (chunk + hdr_len) : chunk;
         const bool skip_non_tail_tap = !in_tail && skip_prefix_taps;
@@ -6799,6 +7067,11 @@ core::Result<PrefillSliceOutput> MuseGlimmerRunner::prefill_slice(const PrefillS
         }
         if (max_parallel_slots_ > 1u && !is_last_overall) {
             (void)kv_manager_.trim_expired_swa_blocks(req.seq_id);
+        }
+        if (elastic_kv_ctrl_.enabled()) {
+            if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
+                return dq;
+            }
         }
 
         if (capture_chunk && drafter_wants_taps) {
@@ -6941,6 +7214,11 @@ core::Result<StepOutput> MuseGlimmerRunner::decode_step(const ForwardRequest& re
     if (max_parallel_slots_ > 1u) {
         (void)kv_manager_.trim_expired_swa_blocks(req.seq_id);
     }
+    if (elastic_kv_ctrl_.enabled()) {
+        if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
+            return dq;
+        }
+    }
 
     return out;
 }
@@ -7007,6 +7285,12 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
             (void)kv_manager_.truncate_seq(sid, prev_len);
         }
     };
+
+    if (elastic_kv_ctrl_.enabled()) {
+        if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
+            return dq;
+        }
+    }
 
     uint32_t max_seq_len = 0u;
     for (uint32_t b = 0u; b < B; ++b) {
@@ -7110,6 +7394,19 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
 
         batch_sample_meta_host_[b] = meta;
     }
+    if (elastic_kv_ctrl_.enabled()) {
+        // Refresh full block tables across all B slots in case a later slot triggered Elastic KV migration.
+        batch_full_bt_host_.clear();
+        for (uint32_t b = 0u; b < B; ++b) {
+            const auto     fbt         = kv_manager_.full_block_table(req.items[b].seq_id);
+            const uint32_t logical_blk = host_bsp.positions[b] / kernels::kKvBlockSize;
+            host_bsp.full_write_pages[b] =
+                (!fbt.empty() && logical_blk < fbt.size()) ? fbt[logical_blk] : -1;
+            host_bsp.full_bt_offsets[b] = static_cast<uint32_t>(batch_full_bt_host_.size());
+            batch_full_bt_host_.insert(batch_full_bt_host_.end(), fbt.begin(), fbt.end());
+        }
+    }
+
     host_bsp.max_seq_len = max_seq_len;
 
     // 1. Async per-rank metadata upload (tokens, block tables, BatchStepParams, StepParams for BAR1 step_seq)
@@ -7302,6 +7599,10 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
                             ain.fa2_splits_override = 0u;
                             ain.lora_hook           = load_cfg_.lora_hook;
                             ain.profiler            = nullptr;
+                            ain.far_k_pool_dev      = kvp.far_k_pool_dev;
+                            ain.far_v_pool_dev      = kvp.far_v_pool_dev;
+                            ain.far_k_dtype         = load_cfg_.elastic_kv.far_k_dtype;
+                            ain.far_v_dtype         = load_cfg_.elastic_kv.far_v_dtype;
                             const uint32_t attn_phase = static_cast<uint32_t>(2u * s + 1u);
                             const bool fuse_attn_epilogue =
                                 use_tp_fp16 && (load_cfg_.lora_hook == nullptr) && layer.attn.has_local_work() &&
@@ -7525,6 +7826,10 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
                         ain.split_k_override    = gemm_split_k_override_;
                         ain.lora_hook           = load_cfg_.lora_hook;
                         ain.profiler            = (r == 0u) ? prof_ptr : nullptr;
+                        ain.far_k_pool_dev      = kvp.far_k_pool_dev;
+                        ain.far_v_pool_dev      = kvp.far_v_pool_dev;
+                        ain.far_k_dtype         = load_cfg_.elastic_kv.far_k_dtype;
+                        ain.far_v_dtype         = load_cfg_.elastic_kv.far_v_dtype;
                         if (auto lcst = emit_loop_conditioning_before_step(rs, st, s, B); !lcst.ok()) {
                             rollback_kv(); return lcst;
                         }
@@ -7687,6 +7992,10 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
                         ain.split_k_override = gemm_split_k_override_;
                         ain.lora_hook        = load_cfg_.lora_hook;
                         ain.profiler         = (r == 0u) ? prof_ptr : nullptr;
+                        ain.far_k_pool_dev   = kvp.far_k_pool_dev;
+                        ain.far_v_pool_dev   = kvp.far_v_pool_dev;
+                        ain.far_k_dtype      = load_cfg_.elastic_kv.far_k_dtype;
+                        ain.far_v_dtype      = load_cfg_.elastic_kv.far_v_dtype;
                         if (auto lcst = emit_loop_conditioning_before_step(rs, strm, s, B); !lcst.ok()) {
                             return lcst;
                         }
@@ -7815,6 +8124,11 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
 
     decode_steps_total_         += B;
     batched_decode_steps_total_ += 1u;
+    if (elastic_kv_ctrl_.enabled()) {
+        if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
+            return dq;
+        }
+    }
 
     if (load_cfg_.capture_full_logits) {
         if (auto st = gather_full_logits_from_ranks(B); !st.ok()) {
@@ -7982,6 +8296,12 @@ core::Result<StepOutput> MuseGlimmerRunner::verify_tree_with_constraints_impl(
         }
         if (max_parallel_slots_ > 1u) {
             (void)kv_manager_.trim_expired_swa_blocks(seq_id);
+        }
+    }
+
+    if (elastic_kv_ctrl_.enabled()) {
+        if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
+            return dq;
         }
     }
 
@@ -8814,6 +9134,7 @@ void MuseGlimmerRunner::reset_graphs() noexcept {
 void MuseGlimmerRunner::clear_kv() noexcept {
     prefix_tree_.clear();
     kv_manager_.reset_all();
+    elastic_kv_ctrl_.reset_all();
     seq_tokens_.clear();
     clear_pending_taps();
 }
@@ -9109,7 +9430,18 @@ core::Result<kv::KvPrefixSnapshot> MuseGlimmerRunner::export_prefix_kv_with_swa_
         const auto     sbt              = kv_manager_.swa_block_table(seq_id);
 
         if (seq_len >= aligned_tokens && (!has_full || fbt.size() >= n_full_blocks)) {
-            if (!has_swa) {
+            bool any_far_block = false;
+            if (has_full) {
+                for (uint32_t b = 0u; b < n_full_blocks; ++b) {
+                    if (kv::is_encoded_far_block(fbt[b])) {
+                        any_far_block = true;
+                        break;
+                    }
+                }
+            }
+            if (any_far_block) {
+                // Prefix blocks migrated into compact far-tier pool cannot be exported as near-dtype snapshots.
+            } else if (!has_swa) {
                 if (has_full) {
                     full_ids.assign(fbt.begin(), fbt.begin() + static_cast<std::ptrdiff_t>(n_full_blocks));
                 }
@@ -9582,6 +9914,13 @@ RunnerTelemetry MuseGlimmerRunner::telemetry() const noexcept {
     t.last_prefill_nkv_bucket     = last_prefill_nkv_bucket_;
     t.last_prefill_fitted_ubatch  = last_prefill_fitted_ubatch_;
     t.spec_prefill_evict_cycles   = spec_prefill_evict_cycles_;
+    if (elastic_kv_ctrl_.enabled()) {
+        const auto es = elastic_kv_ctrl_.stats();
+        t.elastic_kv_blocks_downquantized = es.blocks_downquantized;
+        t.elastic_kv_bytes_saved          = es.bytes_saved_estimate;
+        t.elastic_kv_pressure_events      = es.pressure_events;
+        t.elastic_kv_active_far_blocks    = es.active_far_blocks;
+    }
     t.tp_allreduce                = tp_world_.allreduce_stats();
     t.rank_vram.reserve(ranks_.size());
     for (const auto& rs : ranks_) {

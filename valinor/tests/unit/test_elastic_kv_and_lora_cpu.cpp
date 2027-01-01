@@ -3,6 +3,7 @@
 #include "valinor/core/diagnostics.hpp"
 #include "valinor/core/fault_injector.hpp"
 #include "valinor/core/sys_interfaces.hpp"
+#include "valinor/engine/blocks/attention_block.hpp"
 #include "valinor/engine/blocks/dense_ffn_block.hpp"
 #include "valinor/engine/blocks/recurrent_block.hpp"
 #include "valinor/engine/hooks.hpp"
@@ -12,6 +13,7 @@
 #include "valinor/engine/kernels/quant_repack.hpp"
 #include "valinor/engine/kv/elastic_kv.hpp"
 #include "valinor/engine/kv/paged_kv_manager.hpp"
+#include "valinor/engine/kv/radix_prefix_tree.hpp"
 #include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/models/muse_glimmer.hpp"
 #include "valinor/engine/models/nemotron_h_moe.hpp"
@@ -2842,8 +2844,8 @@ TEST_CASE("M2 Audit C1: TP=2 LoRA sharding equivalence across all 14 projection 
             REQUIRE(write_synthetic_lora_gguf("mem/c1_te_q.gguf", te_only, &fs).ok());
             LoraHook hook;
             REQUIRE(hook.registry().load_from_gguf("mem/c1_te_q.gguf", "teq", 1.0f, &fs).ok());
-            const std::array<int, 2> devs2 = {0, 1};
 #if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
+            const std::array<int, 2> devs2 = {0, 1};
             CHECK(hook.init_gpu_ranks(devs2, 16u, 0u, nullptr).code == ErrorCode::UnsupportedHardware);
 #endif
         }
@@ -3386,4 +3388,473 @@ TEST_CASE("M2 Audit M8: LoRA general.architecture validation (match, case-insens
         CHECK(st.message.find("arch_mismatch") != std::string::npos);
         CHECK(cap.count() >= 1u);
     }
+}
+
+// ===========================================================================
+// 12. M2 Audit C5: Elastic KV Runtime Wiring, Pool Sizing, AttentionBlock
+//     Mixed-Tier Dispatch, Batched Validation, & RadixPrefixTree Far Safety
+// ===========================================================================
+TEST_CASE("M2 Audit C5: make_elastic_kv_config, plan_elastic_kv_pool_blocks, and prefill chunk clamping") {
+    // 12A. make_elastic_kv_config across all KvDtype combinations
+    {
+        auto f16 = make_elastic_kv_config(KvDtype::F16, KvDtype::F16, 1024u);
+        REQUIRE(f16.ok());
+        CHECK(f16.value().enabled);
+        CHECK(f16.value().mode == ElasticKvMode::DualTierPool);
+        CHECK(f16.value().near_k_dtype == KvDtype::F16);
+        CHECK(f16.value().near_v_dtype == KvDtype::F16);
+        CHECK(f16.value().far_k_dtype == KvDtype::Q6);
+        CHECK(f16.value().far_v_dtype == KvDtype::Q4);
+        CHECK(f16.value().near_window_tokens == 1024u);
+
+        auto fp8 = make_elastic_kv_config(KvDtype::Fp8, KvDtype::Q8, 256u);
+        REQUIRE(fp8.ok());
+        CHECK(fp8.value().far_k_dtype == KvDtype::Q6);
+        CHECK(fp8.value().far_v_dtype == KvDtype::Q4);
+
+        auto q8 = make_elastic_kv_config(KvDtype::Q8, KvDtype::Q6, 128u);
+        REQUIRE(q8.ok());
+        CHECK(q8.value().far_k_dtype == KvDtype::Q6);
+        CHECK(q8.value().far_v_dtype == KvDtype::Q4);
+
+        auto q6 = make_elastic_kv_config(KvDtype::Q6, KvDtype::Q5, 64u);
+        REQUIRE(q6.ok());
+        CHECK(q6.value().far_k_dtype == KvDtype::Q5);
+        CHECK(q6.value().far_v_dtype == KvDtype::Q4);
+
+        auto q5 = make_elastic_kv_config(KvDtype::Q5, KvDtype::Q5, 32u, ElasticKvMode::InPlace);
+        REQUIRE(q5.ok());
+        CHECK(q5.value().far_k_dtype == KvDtype::Q4);
+        CHECK(q5.value().far_v_dtype == KvDtype::Q4);
+        CHECK(q5.value().mode == ElasticKvMode::InPlace);
+
+        // Q4 near K or Q4 near V cannot be strictly down-quantized further -> rejected!
+        CHECK_FALSE(make_elastic_kv_config(KvDtype::Q4, KvDtype::F16, 64u).ok());
+        CHECK_FALSE(make_elastic_kv_config(KvDtype::F16, KvDtype::Q4, 64u).ok());
+        CHECK_FALSE(make_elastic_kv_config(KvDtype::Unknown, KvDtype::F16, 64u).ok());
+        CHECK_FALSE(make_elastic_kv_config(KvDtype::F16, KvDtype::Unknown, 64u).ok());
+        CHECK_FALSE(make_elastic_kv_config(KvDtype::F16, KvDtype::F16, 0u).ok());
+        CHECK_FALSE(make_elastic_kv_config(KvDtype::F16, KvDtype::F16, 20u).ok());
+        // Out-of-enum cast exercises default switch branch
+        CHECK_FALSE(make_elastic_kv_config(static_cast<KvDtype>(99), KvDtype::F16, 64u).ok());
+        CHECK_FALSE(make_elastic_kv_config(KvDtype::F16, static_cast<KvDtype>(99), 64u).ok());
+    }
+
+    // 12B. plan_elastic_kv_pool_blocks: disabled (0 B overhead), InPlace (0 extra far), DualTierPool
+    {
+        ElasticKvConfig off{};
+        off.enabled = false;
+        const auto p_off = plan_elastic_kv_pool_blocks(off, 256u, 4096u, 1u);
+        CHECK(p_off.near_full_blocks == 256u);
+        CHECK(p_off.far_full_blocks == 0u);
+
+        ElasticKvConfig inp = make_elastic_kv_config(KvDtype::F16, KvDtype::F16, 64u, ElasticKvMode::InPlace).value();
+        const auto p_ip = plan_elastic_kv_pool_blocks(inp, 256u, 4096u, 1u);
+        CHECK(p_ip.near_full_blocks == 256u);
+        CHECK(p_ip.far_full_blocks == 0u);
+
+        ElasticKvConfig dt = make_elastic_kv_config(KvDtype::F16, KvDtype::F16, 1024u).value();
+        // Zero full blocks -> no-op
+        const auto p_zero = plan_elastic_kv_pool_blocks(dt, 0u, 32768u, 1u);
+        CHECK(p_zero.near_full_blocks == 0u);
+        CHECK(p_zero.far_full_blocks == 0u);
+
+        // Production 32K context: compact near pool + large far pool saving > 50% KV VRAM
+        const auto p_32k = plan_elastic_kv_pool_blocks(dt, 2080u, 32768u, 1u);
+        CHECK(p_32k.near_full_blocks >= 66u);
+        CHECK(p_32k.near_full_blocks < 256u);
+        CHECK(p_32k.far_full_blocks >= 1900u);
+
+        // Toy config (tight near pool so pressure triggers cleanly in E2E)
+        ElasticKvConfig toy = make_elastic_kv_config(KvDtype::F16, KvDtype::F16, 32u).value();
+        toy.pressure_trigger_ratio = 0.50f;
+        toy.pressure_target_ratio  = 0.30f;
+        const auto p_toy = plan_elastic_kv_pool_blocks(toy, 52u, 256u, 1u);
+        CHECK(p_toy.near_full_blocks >= 4u);
+        CHECK(p_toy.near_full_blocks <= 16u);
+        CHECK(p_toy.far_full_blocks >= 16u);
+
+        // Short max_ctx <= near_window_tokens & max_ctx == 0 fallback + multi-slot
+        const auto p_short = plan_elastic_kv_pool_blocks(dt, 96u, 512u, 2u);
+        CHECK(p_short.near_full_blocks == 96u);
+        CHECK(p_short.far_full_blocks >= 4u);
+        const auto p_noctx = plan_elastic_kv_pool_blocks(toy, 52u, 0u, 0u);
+        CHECK(p_noctx.near_full_blocks < 52u);
+        CHECK(p_noctx.far_full_blocks >= 4u);
+    }
+
+    // 12C. compute_elastic_kv_prefill_chunk
+    {
+        CHECK(compute_elastic_kv_prefill_chunk(0u, 10u) == 0u);
+        CHECK(compute_elastic_kv_prefill_chunk(128u, 0u) == 16u);
+        CHECK(compute_elastic_kv_prefill_chunk(128u, 1u) == 16u);
+        CHECK(compute_elastic_kv_prefill_chunk(128u, 2u) == 16u);
+        CHECK(compute_elastic_kv_prefill_chunk(128u, 3u) == 32u);
+        CHECK(compute_elastic_kv_prefill_chunk(128u, 9u) == 128u);
+        CHECK(compute_elastic_kv_prefill_chunk(512u, 9u) == 128u);
+        CHECK(compute_elastic_kv_prefill_chunk(10u, 9u) == 10u);
+    }
+}
+
+TEST_CASE("M2 Audit C5: EngineLoadConfig/RunnerTelemetry propagation, AttentionBlock far validation, & Batched/GQA checks") {
+    // 12D. EngineLoadConfig & RunnerTelemetry defaults + runner load fail-fast validation on CPU build
+    {
+        EngineLoadConfig lcfg{};
+        CHECK_FALSE(lcfg.elastic_kv.enabled);
+        RunnerTelemetry tel{};
+        CHECK(tel.elastic_kv_blocks_downquantized == 0u);
+        CHECK(tel.elastic_kv_bytes_saved == 0u);
+        CHECK(tel.elastic_kv_pressure_events == 0u);
+        CHECK(tel.elastic_kv_active_far_blocks == 0u);
+
+        auto muse = make_muse_glimmer_runner();
+        auto c3   = make_nemotron_h_moe_runner();
+
+        // Invalid ElasticKvConfig (Q4 near -> Q4 far) rejected before HIP check
+        EngineLoadConfig bad_ek{};
+        bad_ek.kv_k_dtype                = KvDtype::Q4;
+        bad_ek.kv_v_dtype                = KvDtype::F16;
+        bad_ek.elastic_kv.enabled        = true;
+        bad_ek.elastic_kv.near_k_dtype   = KvDtype::Q4;
+        bad_ek.elastic_kv.far_k_dtype    = KvDtype::Q4;
+        auto st_m1 = muse->load(bad_ek);
+        CHECK(st_m1.code == ErrorCode::InvalidArgument);
+        auto st_c1 = c3->load(bad_ek);
+        CHECK(st_c1.code == ErrorCode::InvalidArgument);
+
+        // Near dtype mismatch between EngineLoadConfig::kv_*_dtype and elastic_kv.near_*_dtype rejected
+        EngineLoadConfig mismatch{};
+        mismatch.kv_k_dtype = KvDtype::Q8;
+        mismatch.kv_v_dtype = KvDtype::F16;
+        mismatch.elastic_kv = make_elastic_kv_config(KvDtype::F16, KvDtype::F16, 64u).value();
+        CHECK(muse->load(mismatch).code == ErrorCode::InvalidArgument);
+        CHECK(c3->load(mismatch).code == ErrorCode::InvalidArgument);
+
+        EngineLoadConfig mismatch_v{};
+        mismatch_v.kv_k_dtype = KvDtype::F16;
+        mismatch_v.kv_v_dtype = KvDtype::Q8;
+        mismatch_v.elastic_kv = make_elastic_kv_config(KvDtype::F16, KvDtype::F16, 64u).value();
+        CHECK(muse->load(mismatch_v).code == ErrorCode::InvalidArgument);
+        CHECK(c3->load(mismatch_v).code == ErrorCode::InvalidArgument);
+
+        // Valid elastic_kv passes validation and hits UnsupportedHardware on CPU build
+        EngineLoadConfig valid_ek{};
+        valid_ek.kv_k_dtype = KvDtype::F16;
+        valid_ek.kv_v_dtype = KvDtype::F16;
+        valid_ek.elastic_kv = make_elastic_kv_config(KvDtype::F16, KvDtype::F16, 64u).value();
+#if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
+        CHECK(muse->load(valid_ek).code == ErrorCode::UnsupportedHardware);
+        CHECK(c3->load(valid_ek).code == ErrorCode::UnsupportedHardware);
+#endif
+    }
+
+    // 12E. Elastic KV split-KV scratch & batched / straddling-GQA validation
+    {
+        // T == 16, n_head_q == 16 => base_wgs == 256 => 1 split => 0 scratch
+        CHECK(elastic_kv_attention_required_scratch_bytes(16u, 16u, 64u, 1024u) == 0u);
+        // T == 32 (prefill > 16) => 1 split => 0 scratch even for small n_head_q == 4
+        CHECK(elastic_kv_attention_required_scratch_bytes(32u, 4u, 64u, 1024u) == 0u);
+        // Explicit override for T == 1
+        CHECK(elastic_kv_attention_required_scratch_bytes(1u, 4u, 64u, 1024u, 4u) > 0u);
+
+        // Batched scratch sizing branches
+        CHECK(elastic_kv_attention_batched_required_scratch_bytes(0u, 8u, 64u, 1024u) == 0u);
+        CHECK(elastic_kv_attention_batched_required_scratch_bytes(33u, 8u, 64u, 1024u) == 0u);
+        CHECK(elastic_kv_attention_batched_required_scratch_bytes(1u, 0u, 64u, 1024u) == 0u);
+        CHECK(elastic_kv_attention_batched_required_scratch_bytes(1u, 8u, 64u, 128u) == 0u);  // < 16 blocks
+        CHECK(elastic_kv_attention_batched_required_scratch_bytes(32u, 8u, 64u, 1024u) == 0u); // base_wgs == 256
+        const size_t bat_sc = elastic_kv_attention_batched_required_scratch_bytes(2u, 4u, 64u, 1024u);
+        CHECK(bat_sc > 0u);
+        CHECK((bat_sc % 256u) == 0u);
+        CHECK(elastic_kv_attention_batched_required_scratch_bytes(2u, 4u, 64u, 128u, 4u) > 0u);
+
+        valinor::engine::runtime::HipStream dummy_stream{};
+        uint8_t byte_buf = 0u;
+        float   f_buf    = 0.0f;
+        int32_t bt_buf   = 0;
+        valinor::engine::runtime::BatchStepParams bsp{};
+
+        // Straddling GQA validation on decode wrapper
+        ElasticKvAttentionParams dp{};
+        dp.q_f16              = &byte_buf;
+        dp.near_k_pool        = &byte_buf;
+        dp.near_v_pool        = &byte_buf;
+        dp.out_f32            = &f_buf;
+        dp.block_table_dev    = &bt_buf;
+        dp.T                  = 1u;
+        dp.n_head_q           = 3u;
+        dp.n_head_kv          = 2u;
+        dp.head_dim           = 64u;
+        dp.n_kv               = 32u;
+        dp.gqa_ratio_override = 0u;
+        CHECK_FALSE(launch_elastic_kv_paged_attention_decode(dummy_stream, dp).ok()); // 3 % 2 != 0
+        // Straddling GQA out-of-range
+        dp.gqa_ratio_override = 2u;
+        dp.gqa_q_offset       = 2u; // kv_first = 1, kv_last = 2
+        dp.gqa_kv_offset      = 2u; // kv_first < gqa_kv_offset
+        CHECK_FALSE(launch_elastic_kv_paged_attention_decode(dummy_stream, dp).ok());
+        dp.gqa_kv_offset      = 0u; // kv_last = 2 >= 0 + 2
+        CHECK_FALSE(launch_elastic_kv_paged_attention_decode(dummy_stream, dp).ok());
+        // Valid straddling GQA -> reaches CPU UnsupportedHardware
+        dp.gqa_kv_offset      = 1u; // kv_first=1 >= 1, kv_last=2 < 3
+#if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
+        CHECK(launch_elastic_kv_paged_attention_decode(dummy_stream, dp).code == ErrorCode::UnsupportedHardware);
+#endif
+
+        // Batched wrapper exhaustive validation (every null pointer, geometry, GQA, dtype & scratch branch)
+        ElasticKvAttentionBatchedParams bp{};
+        bp.B = 0u;
+        CHECK(launch_elastic_kv_paged_attention_batched(dummy_stream, bp).ok());
+        bp.B = valinor::engine::runtime::kMaxParallelSlots + 1u;
+        CHECK_FALSE(launch_elastic_kv_paged_attention_batched(dummy_stream, bp).ok());
+        bp.B = 2u;
+        CHECK_FALSE(launch_elastic_kv_paged_attention_batched(dummy_stream, bp).ok()); // null q_f16
+        bp.q_f16 = &byte_buf;
+        CHECK_FALSE(launch_elastic_kv_paged_attention_batched(dummy_stream, bp).ok()); // null near_k_pool
+        bp.near_k_pool = &byte_buf;
+        CHECK_FALSE(launch_elastic_kv_paged_attention_batched(dummy_stream, bp).ok()); // null near_v_pool
+        bp.near_v_pool = &byte_buf;
+        CHECK_FALSE(launch_elastic_kv_paged_attention_batched(dummy_stream, bp).ok()); // null batch_params_dev
+        bp.batch_params_dev = &bsp;
+        CHECK_FALSE(launch_elastic_kv_paged_attention_batched(dummy_stream, bp).ok()); // null out_f16 & out_f32
+        bp.out_f16 = &byte_buf;
+        CHECK_FALSE(launch_elastic_kv_paged_attention_batched(dummy_stream, bp).ok()); // n_head_q == 0
+        bp.out_f16 = nullptr;
+        bp.out_f32 = &f_buf;
+        bp.n_head_q = 4u;
+        CHECK_FALSE(launch_elastic_kv_paged_attention_batched(dummy_stream, bp).ok()); // n_head_kv == 0
+        bp.n_head_kv = 2u;
+        CHECK_FALSE(launch_elastic_kv_paged_attention_batched(dummy_stream, bp).ok()); // head_dim == 0
+        bp.head_dim = 48u;
+        CHECK_FALSE(launch_elastic_kv_paged_attention_batched(dummy_stream, bp).ok()); // head_dim % 32 != 0
+        bp.head_dim = 320u;
+        CHECK_FALSE(launch_elastic_kv_paged_attention_batched(dummy_stream, bp).ok()); // head_dim > 256
+        bp.head_dim = 64u;
+        bp.n_head_q = 3u;
+        CHECK_FALSE(launch_elastic_kv_paged_attention_batched(dummy_stream, bp).ok()); // 3 % 2 != 0
+        bp.n_head_q = 4u;
+        bp.near_k_dtype = KvDtype::Unknown;
+        CHECK_FALSE(launch_elastic_kv_paged_attention_batched(dummy_stream, bp).ok()); // invalid near_k_dtype
+        bp.near_k_dtype = KvDtype::F16;
+        bp.near_v_dtype = KvDtype::Unknown;
+        CHECK_FALSE(launch_elastic_kv_paged_attention_batched(dummy_stream, bp).ok()); // invalid near_v_dtype
+        bp.near_v_dtype = KvDtype::F16;
+        bp.far_k_dtype = KvDtype::Unknown;
+        CHECK_FALSE(launch_elastic_kv_paged_attention_batched(dummy_stream, bp).ok()); // invalid far_k_dtype
+        bp.far_k_dtype = KvDtype::Q6;
+        bp.far_v_dtype = KvDtype::Unknown;
+        CHECK_FALSE(launch_elastic_kv_paged_attention_batched(dummy_stream, bp).ok()); // invalid far_v_dtype
+        bp.far_v_dtype = KvDtype::Q4;
+        // Single-split aligned GQA path (num_splits == 1 -> bypasses scratch check)
+        bp.max_n_kv_hint = 32u;
+#if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
+        CHECK(launch_elastic_kv_paged_attention_batched(dummy_stream, bp).code == ErrorCode::UnsupportedHardware);
+#endif
+        // Straddling GQA both OOB conditions + valid straddling + split-KV scratch checks
+        bp.n_head_q           = 3u;
+        bp.gqa_ratio_override = 2u;
+        bp.gqa_q_offset       = 2u; // kv_first = 1, kv_last = 2
+        bp.gqa_kv_offset      = 2u; // kv_first < gqa_kv_offset
+        CHECK_FALSE(launch_elastic_kv_paged_attention_batched(dummy_stream, bp).ok());
+        bp.gqa_kv_offset      = 0u; // kv_last >= gqa_kv_offset + n_head_kv
+        CHECK_FALSE(launch_elastic_kv_paged_attention_batched(dummy_stream, bp).ok());
+        bp.gqa_kv_offset      = 1u; // valid straddling
+        bp.max_n_kv_hint      = 1024u;
+        bp.scratch            = nullptr;
+        bp.scratch_bytes      = 0u;
+        CHECK_FALSE(launch_elastic_kv_paged_attention_batched(dummy_stream, bp).ok()); // null scratch
+        std::vector<uint8_t> scr_vec(elastic_kv_attention_batched_required_scratch_bytes(2u, 3u, 64u, 1024u), 0u);
+        bp.scratch            = scr_vec.data();
+        bp.scratch_bytes      = scr_vec.size() - 1u;
+        CHECK_FALSE(launch_elastic_kv_paged_attention_batched(dummy_stream, bp).ok()); // scratch_bytes too small
+        bp.scratch_bytes      = scr_vec.size();
+#if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
+        CHECK(launch_elastic_kv_paged_attention_batched(dummy_stream, bp).code == ErrorCode::UnsupportedHardware);
+#endif
+    }
+
+    // 12F. AttentionBlock far-pool scratch sizing & input validation
+    {
+        uint8_t dummy_w = 0u;
+        valinor::engine::blocks::AttentionBlockConfig acfg{};
+        acfg.hidden_size      = 64u;
+        acfg.n_head_q_local   = 4u;
+        acfg.n_head_kv_local  = 2u;
+        acfg.gqa_ratio_global = 2u;
+        acfg.head_dim         = 64u;
+        acfg.swa_window       = 0u; // Full attention
+        valinor::engine::blocks::AttentionBlockWeights aw{};
+        aw.W_q = WeightTensor::make_repacked(&dummy_w, 256u, 64u, QuantId::F16);
+        aw.W_k = WeightTensor::make_repacked(&dummy_w, 128u, 64u, QuantId::F16);
+        aw.W_v = WeightTensor::make_repacked(&dummy_w, 128u, 64u, QuantId::F16);
+        aw.W_o = WeightTensor::make_repacked(&dummy_w, 64u, 256u, QuantId::F16);
+
+        valinor::engine::blocks::AttentionBlock blk_full(acfg, aw);
+        REQUIRE(blk_full.validate().ok());
+
+        // Elastic KV scratch >= baseline scratch (and strictly > baseline for T=16, head_dim=64, n_kv=512 where WMMA uses 1 split)
+        const size_t base_s16 = blk_full.required_fa2_scratch_bytes(16u, 512u, false);
+        const size_t elas_s16 = blk_full.required_fa2_scratch_bytes(16u, 512u, true);
+        CHECK(elas_s16 >= base_s16);
+        CHECK(elas_s16 > 0u);
+        const size_t base_bat = blk_full.required_fa2_batched_scratch_bytes(2u, 1024u, false);
+        const size_t elas_bat = blk_full.required_fa2_batched_scratch_bytes(2u, 1024u, true);
+        CHECK(elas_bat >= base_bat);
+        CHECK(elas_bat > 0u);
+
+        // SWA layer never uses elastic far pool -> identical scratch whether elastic_kv is false or true
+        acfg.swa_window = 128u;
+        valinor::engine::blocks::AttentionBlock blk_swa(acfg, aw);
+        CHECK(blk_swa.required_fa2_scratch_bytes(16u, 512u, true) ==
+              blk_swa.required_fa2_scratch_bytes(16u, 512u, false));
+        CHECK(blk_swa.required_fa2_batched_scratch_bytes(2u, 1024u, true) ==
+              blk_swa.required_fa2_batched_scratch_bytes(2u, 1024u, false));
+
+        // Validation: mismatched far_k_pool_dev / far_v_pool_dev & invalid far dtypes rejected cleanly
+        valinor::engine::runtime::HipStream dummy_stream{};
+        valinor::engine::blocks::AttentionScratchBuffers asc{};
+        float out_p = 0.0f;
+        uint8_t pool_byte = 0u;
+        valinor::engine::blocks::AttentionForwardInputs afi{};
+        afi.out_partial_f32 = &out_p;
+        afi.T               = 1u;
+        afi.far_k_pool_dev  = &pool_byte;
+        afi.far_v_pool_dev  = nullptr;
+        CHECK(blk_full.forward_local(dummy_stream, afi, asc).code == ErrorCode::InvalidArgument);
+        afi.far_k_pool_dev  = nullptr;
+        afi.far_v_pool_dev  = &pool_byte;
+        CHECK(blk_full.forward_local(dummy_stream, afi, asc).code == ErrorCode::InvalidArgument);
+        afi.far_k_pool_dev  = &pool_byte;
+        afi.far_v_pool_dev  = &pool_byte;
+        afi.far_k_dtype     = KvDtype::Unknown;
+        CHECK(blk_full.forward_local(dummy_stream, afi, asc).code == ErrorCode::InvalidArgument);
+        afi.far_k_dtype     = KvDtype::Q6;
+        afi.far_v_dtype     = KvDtype::Unknown;
+        CHECK(blk_full.forward_local(dummy_stream, afi, asc).code == ErrorCode::InvalidArgument);
+        // Valid far pools & null far pools both pass far-pool validation (proceeding to GEMM validation/CPU stub)
+        afi.far_v_dtype     = KvDtype::Q4;
+        CHECK_FALSE(blk_full.forward_local(dummy_stream, afi, asc).ok());
+        afi.far_k_pool_dev  = nullptr;
+        afi.far_v_pool_dev  = nullptr;
+        CHECK_FALSE(blk_full.forward_local(dummy_stream, afi, asc).ok());
+
+        valinor::engine::runtime::BatchStepParams bsp{};
+        valinor::engine::blocks::AttentionBatchedForwardInputs abi{};
+        abi.out_partial_f32  = &out_p;
+        abi.batch_params_dev = &bsp;
+        abi.B                = 2u;
+        abi.far_k_pool_dev   = &pool_byte;
+        abi.far_v_pool_dev   = nullptr;
+        CHECK(blk_full.forward_local_batched(dummy_stream, abi, asc).code == ErrorCode::InvalidArgument);
+        abi.far_k_pool_dev   = nullptr;
+        abi.far_v_pool_dev   = &pool_byte;
+        CHECK(blk_full.forward_local_batched(dummy_stream, abi, asc).code == ErrorCode::InvalidArgument);
+        abi.far_k_pool_dev   = &pool_byte;
+        abi.far_v_pool_dev   = &pool_byte;
+        abi.far_k_dtype      = KvDtype::Unknown;
+        CHECK(blk_full.forward_local_batched(dummy_stream, abi, asc).code == ErrorCode::InvalidArgument);
+        abi.far_k_dtype      = KvDtype::Q6;
+        abi.far_v_dtype      = KvDtype::Unknown;
+        CHECK(blk_full.forward_local_batched(dummy_stream, abi, asc).code == ErrorCode::InvalidArgument);
+        abi.far_v_dtype      = KvDtype::Q4;
+        CHECK_FALSE(blk_full.forward_local_batched(dummy_stream, abi, asc).ok());
+        abi.far_k_pool_dev   = nullptr;
+        abi.far_v_pool_dev   = nullptr;
+        CHECK_FALSE(blk_full.forward_local_batched(dummy_stream, abi, asc).ok());
+    }
+}
+
+TEST_CASE("M2 Audit C5: End-to-end Zone 1 Elastic KV pressure -> migration -> RadixPrefixTree eviction & far-block decode") {
+    ElasticKvConfig ecfg = make_elastic_kv_config(KvDtype::F16, KvDtype::F16, 32u).value();
+    ecfg.pressure_trigger_ratio = 0.50f;
+    ecfg.pressure_target_ratio  = 0.30f;
+
+    const auto pool_plan = plan_elastic_kv_pool_blocks(ecfg, 52u, 256u, 1u);
+    REQUIRE(pool_plan.near_full_blocks >= 4u);
+    REQUIRE(pool_plan.near_full_blocks <= 16u);
+    REQUIRE(pool_plan.far_full_blocks >= 16u);
+
+    PagedKvConfig kv_cfg{};
+    kv_cfg.n_layers              = 2u;
+    kv_cfg.n_head_kv             = 2u;
+    kv_cfg.head_dim              = 64u;
+    kv_cfg.k_dtype               = KvDtype::F16;
+    kv_cfg.v_dtype               = KvDtype::F16;
+    kv_cfg.far_k_dtype           = ecfg.far_k_dtype;
+    kv_cfg.far_v_dtype           = ecfg.far_v_dtype;
+    kv_cfg.block_size            = kKvBlockSize;
+    kv_cfg.total_full_blocks     = pool_plan.near_full_blocks;
+    kv_cfg.total_far_full_blocks = pool_plan.far_full_blocks;
+    kv_cfg.layer_is_swa          = {false, false};
+
+    auto mgr  = PagedKvManager::create(kv_cfg).value();
+    auto ctrl = ElasticKvController::create(ecfg, kv_cfg.total_full_blocks, 2u, 2u, 64u).value();
+    RadixPrefixTree tree;
+    tree.attach_kv_manager(&mgr);
+    // Chained callback matching runner wiring
+    mgr.set_full_block_evict_callback([&](int32_t bid) {
+        tree.on_block_evicted(bid);
+        ctrl.on_near_block_reset(bid);
+    });
+
+    // Allocate 96 tokens (6 full blocks >= 50% of near_full_blocks=9) and insert prefix into RadixPrefixTree!
+    std::vector<int32_t> toks(96u);
+    std::iota(toks.begin(), toks.end(), 100);
+    REQUIRE(mgr.allocate_slots(1u, 96u).ok());
+    REQUIRE(tree.insert_prefix(toks, mgr.full_block_table(1u)).ok());
+    CHECK(tree.stats().cached_nodes == 6u);
+
+    // Pressure triggers -> oldest 4 blocks (outside 32-token near window) migrate near -> far
+    // and RadixPrefixTree cleanly detaches the migrated cached nodes without dangling refs!
+    auto ops = ctrl.plan_downquant_batch(mgr);
+    REQUIRE(ops.ok());
+    REQUIRE(ops.value().size() >= 3u);
+    REQUIRE(ctrl.commit_downquant_batch(mgr, ops.value()).ok());
+
+    CHECK(ctrl.stats().blocks_downquantized == ops.value().size());
+    CHECK(ctrl.stats().bytes_saved_estimate > 0u);
+    CHECK(ctrl.stats().active_far_blocks == ops.value().size());
+    CHECK(ctrl.stats().pressure_events == 1u);
+    CHECK(tree.stats().cached_nodes == 0u); // Root prefix block migrated -> entire stale chain evicted cleanly!
+
+    // Subsequent insert_prefix on a sequence whose prefix starts with encoded far blocks stops cleanly (Ok, 0 nodes)
+    const auto bt_after = mgr.full_block_table(1u);
+    REQUIRE(is_encoded_far_block(bt_after[0]));
+    REQUIRE(tree.insert_prefix(toks, bt_after).ok());
+    CHECK(tree.stats().cached_nodes == 0u);
+
+    // Continue chunked prefill beyond near pool capacity (another 96 tokens = 192 total > 9*16=144 near cap!)
+    uint32_t rem = 96u;
+    while (rem > 0u) {
+        auto more_ops = ctrl.plan_downquant_batch(mgr);
+        REQUIRE(more_ops.ok());
+        if (!more_ops.value().empty()) {
+            REQUIRE(ctrl.commit_downquant_batch(mgr, more_ops.value()).ok());
+        }
+        const uint32_t avail = mgr.stats().free_full_blocks + mgr.reclaimable_full_blocks();
+        const uint32_t chunk = compute_elastic_kv_prefill_chunk(rem, avail);
+        REQUIRE(chunk > 0u);
+        REQUIRE(mgr.allocate_slots(1u, chunk).ok());
+        rem -= chunk;
+    }
+    CHECK(mgr.seq_len(1u) == 192u);
+    CHECK(ctrl.stats().active_far_blocks >= 4u);
+
+    // Cleanup frees both near & far blocks cleanly back to 0 active
+    REQUIRE(mgr.free_seq(1u).ok());
+    ctrl.reset_all();
+    CHECK(mgr.stats().active_full_blocks == 0u);
+    CHECK(mgr.stats().active_far_full_blocks == 0u);
+    CHECK(ctrl.stats().blocks_downquantized == 0u);
+    mgr.set_full_block_evict_callback(nullptr);
+
+    // Also verify cached-block migration when evict callback is null (clean unmark_block_cached without crash)
+    REQUIRE(mgr.allocate_slots(2u, 32u).ok());
+    const int32_t cached_blk = mgr.full_block_table(2u)[0];
+    REQUIRE(mgr.mark_block_cached(cached_blk).ok());
+    auto far_blk = mgr.acquire_far_block();
+    REQUIRE(far_blk.ok());
+    REQUIRE(mgr.migrate_full_block_to_far(cached_blk, far_blk.value()).ok());
+    CHECK_FALSE(mgr.is_block_cached(cached_blk));
+    REQUIRE(mgr.free_seq(2u).ok());
 }

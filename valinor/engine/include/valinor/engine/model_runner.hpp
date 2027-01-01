@@ -6,6 +6,7 @@
 #include "valinor/engine/hooks.hpp"
 #include "valinor/engine/kernels/kv_layout.hpp"
 #include "valinor/engine/kernels/weight_tensor.hpp"
+#include "valinor/engine/kv/elastic_kv.hpp"
 #include "valinor/engine/kv/kv_snapshot.hpp"
 #include "valinor/engine/runtime/step_params.hpp"
 #include "valinor/engine/runtime/tp_world.hpp"
@@ -125,6 +126,7 @@ struct EngineLoadConfig {
     bool                  gfx12_tiled_act            = false; // RDNA 4 (gfx12) contiguous-tiled x_fp8 activation layout (WP 1D.2)
     uint64_t              moe_vram_expert_budget_bytes = 0u;  // 0 => auto/all-VRAM; >0 => per-rank VRAM cap for MoE experts before host overflow
     std::filesystem::path moe_ranking_path;                   // Optional sibling moe-cache-ranking*.bin for hot-expert VRAM prioritization
+    kv::ElasticKvConfig   elastic_kv{};                       // Opt-in near/far KV precision tiering (default enabled = false, 0 overhead)
 };
 
 struct ImageEmbeddingSpan {
@@ -252,6 +254,10 @@ struct RunnerTelemetry {
     uint64_t                           spec_prefill_evict_cycles = 0;
     uint32_t                           moe_vram_experts          = 0;
     uint32_t                           moe_host_experts          = 0;
+    uint64_t                           elastic_kv_blocks_downquantized = 0;
+    uint64_t                           elastic_kv_bytes_saved          = 0;
+    uint64_t                           elastic_kv_pressure_events      = 0;
+    uint32_t                           elastic_kv_active_far_blocks    = 0;
     runtime::TpAllReduceStats          tp_allreduce{};
     std::vector<runtime::VramTelemetry> rank_vram;
 

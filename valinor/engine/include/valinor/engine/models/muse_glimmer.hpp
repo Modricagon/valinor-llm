@@ -5,6 +5,7 @@
 #include "valinor/engine/blocks/dense_ffn_block.hpp"
 #include "valinor/engine/blocks/lm_head_block.hpp"
 #include "valinor/engine/blocks/norm_block.hpp"
+#include "valinor/engine/kv/elastic_kv.hpp"
 #include "valinor/engine/kv/paged_kv_manager.hpp"
 #include "valinor/engine/kv/radix_prefix_tree.hpp"
 #include "valinor/engine/loop_adapter.hpp"
@@ -443,6 +444,12 @@ private:
         runtime::HipEvent                       tp_ffn_ready_event{};
         runtime::HipEvent                       meta_upload_done_event{};
         bool                                    meta_upload_pending   = false;
+        // Pre-allocated Elastic KV staging (allocated ONLY when elastic_kv.enabled == true; 0 B when disabled!)
+        kv::ElasticBlockPair*                   elastic_pairs_dev      = nullptr;
+        uint32_t                                elastic_pairs_capacity = 0u;
+        runtime::HipPinnedBuffer                elastic_pairs_pinned{};
+        runtime::HipEvent                       elastic_upload_done_event{};
+        bool                                    elastic_upload_pending = false;
         runtime::HipDeviceBuffer                peer_inbox_attn_buf{};     // Uncached VRAM for BAR1 P2P coherency
         runtime::HipDeviceBuffer                peer_inbox_ffn_buf{};      // Uncached VRAM for BAR1 P2P coherency
         runtime::HipDeviceBuffer                peer_signal_buf{};         // Uncached VRAM for BAR1 P2P barrier
@@ -625,6 +632,7 @@ private:
     static void                dma_timing_end_cb(void* user_data) noexcept;
 
     [[nodiscard]] core::Status gather_full_logits_from_ranks(uint32_t T_lm);
+    [[nodiscard]] core::Status maybe_run_elastic_kv_downquant();
     [[nodiscard]] core::Result<kv::SlotAllocationResult> allocate_slots_with_pin_reclaim(
         uint32_t seq_id,
         uint32_t n_tokens);
@@ -668,6 +676,7 @@ private:
     runtime::TpWorld                            tp_world_{};
     std::vector<RankState>                      ranks_;
     kv::PagedKvManager                          kv_manager_{};
+    kv::ElasticKvController                     elastic_kv_ctrl_{};
     kv::RadixPrefixTree                         prefix_tree_{};
     kv::KvCacheFingerprint                      kv_fingerprint_{};
     uint64_t                                    active_lora_fingerprint_ = 0ull;

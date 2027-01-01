@@ -543,6 +543,9 @@ core::Status RadixPrefixTree::insert_prefix(
         }
 
         const int32_t fblk = full_block_ids[b];
+        if (is_encoded_far_block(fblk)) {
+            break;
+        }
         if (kv_manager_ != nullptr && fblk >= 0) {
             if (auto st = kv_manager_->mark_block_cached(fblk); !st.ok()) {
                 return st;

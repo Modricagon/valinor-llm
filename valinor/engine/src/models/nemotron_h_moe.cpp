@@ -388,6 +388,7 @@ core::Status upload_bytes_to_device(
 } // namespace
 
 NemotronHMoeRunner::~NemotronHMoeRunner() {
+    kv_mgr_.set_full_block_evict_callback(nullptr);
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     if (loaded_ && !ranks_.empty() && ranks_[0].dynamic_moe_cache_active) {
         const auto st = ranks_[0].dynamic_moe_cache.stats();
@@ -498,6 +499,15 @@ void NemotronHMoeRunner::update_dynamic_expert_caches_async(uint32_t n_tokens) {
 }
 
 core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
+    if (auto st = cfg.elastic_kv.validate(); !st.ok()) {
+        return st;
+    }
+    if (cfg.elastic_kv.enabled &&
+        (cfg.elastic_kv.near_k_dtype != cfg.kv_k_dtype || cfg.elastic_kv.near_v_dtype != cfg.kv_v_dtype)) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "NemotronHMoeRunner::load: elastic_kv near K/V dtypes must match kv_k_dtype/kv_v_dtype");
+    }
 #if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
     (void)cfg;
     return core::Status::Error(
@@ -819,13 +829,41 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
     kv_global_cfg.swa_window        = 0u;
     kv_global_cfg.layer_is_swa.assign(kv_global_cfg.n_layers, false);
     kv_global_cfg.layer_backing.assign(kv_global_cfg.n_layers, cfg.kv_backing);
+    if (cfg.elastic_kv.enabled && n_attn_layers_ > 0u) {
+        const auto eplan = kv::plan_elastic_kv_pool_blocks(
+            cfg.elastic_kv, kv_global_cfg.total_full_blocks, spec_.max_ctx, max_parallel_slots_);
+        kv_global_cfg.total_full_blocks     = eplan.near_full_blocks;
+        kv_global_cfg.total_far_full_blocks = eplan.far_full_blocks;
+        kv_global_cfg.far_k_dtype           = cfg.elastic_kv.far_k_dtype;
+        kv_global_cfg.far_v_dtype           = cfg.elastic_kv.far_v_dtype;
+    }
 
     auto kvm_res = kv::PagedKvManager::create(kv_global_cfg);
     if (!kvm_res.ok()) {
         return kvm_res.status();
     }
     kv_mgr_ = std::move(kvm_res.value());
+    if (cfg.elastic_kv.enabled && n_attn_layers_ > 0u) {
+        auto ect_res = kv::ElasticKvController::create(
+            cfg.elastic_kv,
+            kv_global_cfg.total_full_blocks,
+            n_attn_layers_,
+            spec_.n_head_kv,
+            spec_.head_dim);
+        if (!ect_res.ok()) {
+            return ect_res.status();
+        }
+        elastic_kv_ctrl_ = std::move(ect_res.value());
+    } else {
+        elastic_kv_ctrl_ = kv::ElasticKvController{};
+    }
     prefix_tree_.attach_kv_manager(&kv_mgr_);
+    if (elastic_kv_ctrl_.enabled()) {
+        kv_mgr_.set_full_block_evict_callback([this](int32_t bid) {
+            prefix_tree_.on_block_evicted(bid);
+            elastic_kv_ctrl_.on_near_block_reset(bid);
+        });
+    }
 
     // 7. Per-rank exact zone sizing, VramArena creation, weight repacking, and scratch binding
     ranks_.clear();
@@ -1053,7 +1091,7 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
                 kernels::gfx12_act_fp8_required_bytes(T_max, H),
                 kernels::gfx12_act_fp8_required_bytes(T_max, q_dim),
             }));
-            const size_t fa2_s = align_up_256_sz(std::max({
+            size_t fa2_s_raw = std::max({
                 kernels::paged_attention_required_scratch_bytes(
                     1u, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx, 0u, rs.device_wgp_count),
                 kernels::paged_attention_required_scratch_bytes(
@@ -1062,7 +1100,22 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
                     max_lm_t_, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx, 0u, rs.device_wgp_count),
                 kernels::paged_attention_batched_required_scratch_bytes(
                     max_parallel_slots_, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx),
-            }));
+            });
+            if (elastic_kv_ctrl_.enabled()) {
+                for (uint32_t t_chk = 1u; t_chk <= max_lm_t_; ++t_chk) {
+                    if (t_chk <= 16u) {
+                        fa2_s_raw = std::max(
+                            fa2_s_raw,
+                            kv::elastic_kv_attention_required_scratch_bytes(
+                                t_chk, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx, 0u));
+                    }
+                    fa2_s_raw = std::max(
+                        fa2_s_raw,
+                        kv::elastic_kv_attention_batched_required_scratch_bytes(
+                            t_chk, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx, 0u));
+                }
+            }
+            const size_t fa2_s = align_up_256_sz(fa2_s_raw);
             attn_work_b = q_b + k_b + v_b + ao_b + gm_b + fa2_s + 4096u;
         }
 
@@ -1146,6 +1199,16 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
         scratch_b += align_up_256(static_cast<uint64_t>(rs.max_history_tokens) * max_parallel_slots_ * sizeof(int32_t));
         scratch_b += align_up_256(static_cast<uint64_t>(std::max<uint32_t>(1u, n_attn_layers_)) * sizeof(kernels::KvCompactLayerDesc));
         scratch_b += align_up_256(static_cast<uint64_t>(max_parallel_slots_) * sizeof(runtime::BatchSlotSampleMeta));
+        const uint32_t elastic_pairs_cap = elastic_kv_ctrl_.enabled()
+                                               ? std::max<uint32_t>(1u, kv_global_cfg.total_full_blocks)
+                                               : 0u;
+        const uint64_t elastic_pairs_b   = elastic_kv_ctrl_.enabled()
+                                               ? align_up_256(static_cast<uint64_t>(elastic_pairs_cap) *
+                                                              sizeof(kv::ElasticBlockPair))
+                                               : 0ull;
+        if (elastic_pairs_b > 0ull) {
+            scratch_b += elastic_pairs_b;
+        }
         scratch_b += align_up_256(static_cast<uint64_t>(max_lm_t_) * sizeof(kernels::VTopKRow));
         if (r == 0u) {
             scratch_b += align_up_256(static_cast<uint64_t>(max_lm_t_) * sizeof(kernels::VTopKRow));
@@ -1361,7 +1424,10 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
         auto p_kcd  = alloc_sc(static_cast<uint64_t>(std::max<uint32_t>(1u, n_attn_layers_)) * sizeof(kernels::KvCompactLayerDesc));
         auto p_bmt  = alloc_sc(static_cast<uint64_t>(max_parallel_slots_) * sizeof(runtime::BatchSlotSampleMeta));
         auto p_vtl  = alloc_sc(static_cast<uint64_t>(max_lm_t_) * sizeof(kernels::VTopKRow));
-        if (!p_mblk.ok() || !p_gmk.ok() || !p_his.ok() || !p_acc.ok() || !p_kcd.ok() || !p_bmt.ok() || !p_vtl.ok()) {
+        auto p_ep   = elastic_kv_ctrl_.enabled()
+                          ? alloc_sc(elastic_pairs_b)
+                          : core::Result<void*>(static_cast<void*>(nullptr));
+        if (!p_mblk.ok() || !p_gmk.ok() || !p_his.ok() || !p_acc.ok() || !p_kcd.ok() || !p_bmt.ok() || !p_vtl.ok() || !p_ep.ok()) {
             return core::Status::Error(core::ErrorCode::OutOfMemory, "NemotronHMoeRunner: metadata alloc failed");
         }
         rs.step_meta_block_dev  = static_cast<uint8_t*>(p_mblk.value());
@@ -1379,8 +1445,10 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
         rs.history_tokens_dev   = static_cast<int32_t*>(p_his.value());
         rs.accepted_slots_dev   = static_cast<int32_t*>(p_acc.value());
         rs.kv_compact_descs_dev = static_cast<kernels::KvCompactLayerDesc*>(p_kcd.value());
-        rs.batch_meta_dev       = static_cast<runtime::BatchSlotSampleMeta*>(p_bmt.value());
-        rs.vtopk_local_dev      = static_cast<kernels::VTopKRow*>(p_vtl.value());
+        rs.batch_meta_dev         = static_cast<runtime::BatchSlotSampleMeta*>(p_bmt.value());
+        rs.vtopk_local_dev        = static_cast<kernels::VTopKRow*>(p_vtl.value());
+        rs.elastic_pairs_dev      = static_cast<kv::ElasticBlockPair*>(p_ep.value());
+        rs.elastic_pairs_capacity = elastic_pairs_cap;
 
         if (r == 0u) {
             auto p_mv = alloc_sc(static_cast<uint64_t>(max_lm_t_) * sizeof(kernels::VTopKRow));
@@ -1410,6 +1478,19 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
         if (!ev_meta.ok()) return ev_meta.status();
         rs.meta_upload_done_event = std::move(ev_meta.value());
         rs.meta_upload_pending    = false;
+
+        if (elastic_kv_ctrl_.enabled()) {
+            auto ep_res = runtime::HipPinnedBuffer::allocate(
+                static_cast<size_t>(elastic_pairs_cap) * sizeof(kv::ElasticBlockPair),
+                runtime::kDefaultPinnedMallocFlags);
+            if (!ep_res.ok()) return ep_res.status();
+            rs.elastic_pairs_pinned_ = std::move(ep_res.value());
+
+            auto ev_el = runtime::HipEvent::create(rs.device_id);
+            if (!ev_el.ok()) return ev_el.status();
+            rs.elastic_upload_done_event = std::move(ev_el.value());
+            rs.elastic_upload_pending    = false;
+        }
 
         const size_t batch_stage_bytes =
             align_up_256_sz(static_cast<size_t>(max_parallel_slots_) * sizeof(runtime::BatchSlotSampleMeta)) +
@@ -2312,6 +2393,99 @@ core::Status NemotronHMoeRunner::execute_cow_copies(std::span<const kv::BlockCop
     });
 }
 
+core::Status NemotronHMoeRunner::maybe_run_elastic_kv_downquant() {
+    if (!elastic_kv_ctrl_.enabled() || n_attn_layers_ == 0u) {
+        return core::Status::Ok();
+    }
+    auto ops_res = elastic_kv_ctrl_.plan_downquant_batch(kv_mgr_);
+    if (!ops_res.ok()) {
+        return ops_res.status();
+    }
+    const auto& ops = ops_res.value();
+    if (ops.empty()) {
+        return core::Status::Ok();
+    }
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    const uint32_t num_pairs  = static_cast<uint32_t>(ops.size());
+    const size_t   pair_bytes = static_cast<size_t>(num_pairs) * sizeof(kv::ElasticBlockPair);
+    const bool     in_place   = (load_cfg_.elastic_kv.mode == kv::ElasticKvMode::InPlace);
+
+    auto launch_st = tp_world_.parallel_for_ranks([&](uint32_t r) -> core::Status {
+        auto& rs   = ranks_[r];
+        auto& strm = tp_world_.stream(r);
+        if (rs.kv_assign.kv_head_count == 0u) {
+            return core::Status::Ok();
+        }
+        if (rs.elastic_pairs_dev == nullptr || !rs.elastic_pairs_pinned_.valid() ||
+            rs.elastic_pairs_capacity < num_pairs) {
+            return core::Status::Error(
+                core::ErrorCode::InternalError,
+                "NemotronHMoeRunner: Elastic KV staging buffer not initialized or too small");
+        }
+        auto dg = runtime::HipDeviceGuard::make(rs.device_id);
+        if (!dg.ok()) {
+            return dg.status();
+        }
+        if (rs.elastic_upload_pending) {
+            if (auto w = rs.elastic_upload_done_event.synchronize(); !w.ok()) {
+                return w;
+            }
+            rs.elastic_upload_pending = false;
+        }
+        auto* h_pairs = rs.elastic_pairs_pinned_.host_as<kv::ElasticBlockPair>();
+        for (uint32_t i = 0u; i < num_pairs; ++i) {
+            h_pairs[i].src_block = ops[i].src_block;
+            h_pairs[i].dst_block = ops[i].dst_block;
+        }
+        const hipError_t err = hipMemcpyAsync(
+            rs.elastic_pairs_dev,
+            h_pairs,
+            pair_bytes,
+            hipMemcpyHostToDevice,
+            strm.native_handle());
+        if (err != hipSuccess) {
+            return runtime::hip_error_status(
+                err, "NemotronHMoeRunner: hipMemcpyAsync(elastic_pairs)", rs.device_id);
+        }
+        if (auto re = rs.elastic_upload_done_event.record(strm); !re.ok()) {
+            return re;
+        }
+        rs.elastic_upload_pending = true;
+
+        for (uint32_t al = 0u; al < n_attn_layers_; ++al) {
+            const auto& lp = rs.kv_pools.layer(al);
+            kv::ElasticKvDownquantParams dp{};
+            dp.near_k_pool  = lp.k_pool_dev;
+            dp.near_v_pool  = lp.v_pool_dev;
+            dp.far_k_pool   = in_place ? lp.k_pool_dev : lp.far_k_pool_dev;
+            dp.far_v_pool   = in_place ? lp.v_pool_dev : lp.far_v_pool_dev;
+            dp.pairs_dev    = rs.elastic_pairs_dev;
+            dp.num_pairs    = num_pairs;
+            dp.n_head_kv    = rs.kv_assign.kv_head_count;
+            dp.head_dim     = spec_.head_dim;
+            dp.near_k_dtype = load_cfg_.kv_k_dtype;
+            dp.near_v_dtype = load_cfg_.kv_v_dtype;
+            dp.far_k_dtype  = load_cfg_.elastic_kv.far_k_dtype;
+            dp.far_v_dtype  = load_cfg_.elastic_kv.far_v_dtype;
+            dp.in_place     = in_place;
+            if (auto st = kv::launch_elastic_kv_downquant(strm, dp); !st.ok()) {
+                return st;
+            }
+        }
+        return core::Status::Ok();
+    });
+    if (!launch_st.ok()) {
+        elastic_kv_ctrl_.abort_downquant_batch(kv_mgr_, ops);
+        return launch_st;
+    }
+    return elastic_kv_ctrl_.commit_downquant_batch(kv_mgr_, ops);
+#else
+    elastic_kv_ctrl_.abort_downquant_batch(kv_mgr_, ops);
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedHardware, "Elastic KV downquant requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
 void* NemotronHMoeRunner::resolve_tap_dst(
     const RankState& rs,
     uint32_t layer_idx,
@@ -2528,9 +2702,13 @@ core::Status NemotronHMoeRunner::record_single_gpu_forward(
             afi.pos_base            = pos_base;
             afi.max_n_kv_hint       = n_kv_hint;
             afi.split_k_override    = gemm_split_k_override_;
-            afi.fa2_splits_override = fa2_splits_override;
+            afi.fa2_splits_override = (lp.far_k_pool_dev != nullptr) ? 0u : fa2_splits_override;
             afi.lora_hook           = load_cfg_.lora_hook;
             afi.profiler            = &roofline_profiler_;
+            afi.far_k_pool_dev      = lp.far_k_pool_dev;
+            afi.far_v_pool_dev      = lp.far_v_pool_dev;
+            afi.far_k_dtype         = load_cfg_.elastic_kv.far_k_dtype;
+            afi.far_v_dtype         = load_cfg_.elastic_kv.far_v_dtype;
             if (fuse_cur) {
                 afi.x_fp8_prequant  = rs.prefill_x_fp8;
                 afi.sx_tok_prequant = rs.prefill_sx_tok;
@@ -2789,10 +2967,14 @@ core::Status NemotronHMoeRunner::record_tp2_p2p_rank(
             afi.pos_base            = pos_base;
             afi.max_n_kv_hint       = n_kv_hint;
             afi.split_k_override    = gemm_split_k_override_;
-            afi.fa2_splits_override = fa2_splits_override;
+            afi.fa2_splits_override = (lp.far_k_pool_dev != nullptr) ? 0u : fa2_splits_override;
             afi.lora_hook           = load_cfg_.lora_hook;
             afi.profiler            = (r == 0u) ? &roofline_profiler_ : nullptr;
             afi.peer_push_f16       = use_fused_pp ? &pp : nullptr;
+            afi.far_k_pool_dev      = lp.far_k_pool_dev;
+            afi.far_v_pool_dev      = lp.far_v_pool_dev;
+            afi.far_k_dtype         = load_cfg_.elastic_kv.far_k_dtype;
+            afi.far_v_dtype         = load_cfg_.elastic_kv.far_v_dtype;
             if (auto st = layer.attn.forward_local(stream, afi, asb); !st.ok()) return st;
             if (!use_fused_pp) {
                 if (auto st = kernels::launch_push_peer_and_signal_f32_to_f16(
@@ -3050,6 +3232,10 @@ core::Status NemotronHMoeRunner::record_tp2_p2p_prefill_rank(
             afi.split_k_override = gemm_split_k_override_;
             afi.lora_hook        = load_cfg_.lora_hook;
             afi.profiler         = (r == 0u) ? &roofline_profiler_ : nullptr;
+            afi.far_k_pool_dev   = lp.far_k_pool_dev;
+            afi.far_v_pool_dev   = lp.far_v_pool_dev;
+            afi.far_k_dtype      = load_cfg_.elastic_kv.far_k_dtype;
+            afi.far_v_dtype      = load_cfg_.elastic_kv.far_v_dtype;
             if (use_fused_pp) {
                 if (use_tp_q8) afi.peer_push_q8 = &qp8;
                 else           afi.peer_push_f16 = &pp;
@@ -3576,6 +3762,10 @@ core::Status NemotronHMoeRunner::execute_forward_batch(
                     afi.split_k_override    = gemm_split_k_override_;
                     afi.lora_hook           = load_cfg_.lora_hook;
                     afi.profiler            = (r == 0u) ? &roofline_profiler_ : nullptr;
+                    afi.far_k_pool_dev      = lp.far_k_pool_dev;
+                    afi.far_v_pool_dev      = lp.far_v_pool_dev;
+                    afi.far_k_dtype         = load_cfg_.elastic_kv.far_k_dtype;
+                    afi.far_v_dtype         = load_cfg_.elastic_kv.far_v_dtype;
                     return layer.attn.forward_local(strm, afi, asb);
                 }); !st.ok()) {
                 return st;
@@ -4131,6 +4321,14 @@ core::Result<StepOutput> NemotronHMoeRunner::prefill(const ForwardRequest& req) 
         if (chunk_in_tap_window && use_pinned_tap_pool && tap_pin_cursor + chunk > 2048u) {
             chunk = std::max<uint32_t>(1u, 2048u - tap_pin_cursor);
         }
+        if (elastic_kv_ctrl_.enabled() && kv_mgr_.config().has_far_full_pool()) {
+            if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
+                return dq;
+            }
+            const uint32_t avail_near =
+                kv_mgr_.stats().free_full_blocks + kv_mgr_.reclaimable_full_blocks();
+            chunk = kv::compute_elastic_kv_prefill_chunk(chunk, avail_near);
+        }
 
         const bool is_final_chunk = (cursor + chunk == total_n);
         const bool do_tap_chunk   = chunk_in_tap_window &&
@@ -4170,6 +4368,12 @@ core::Result<StepOutput> NemotronHMoeRunner::prefill(const ForwardRequest& req) 
 
         cursor        += chunk;
         processed_new += chunk;
+
+        if (elastic_kv_ctrl_.enabled()) {
+            if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
+                return dq;
+            }
+        }
 
         // Snapshot exact Attention KV + Mamba-2 state at snap_target:
         //   - Cold/large prefills (n_new >= 512): export synchronously into host recurrent_prefix_cache_ immediately.
@@ -4390,6 +4594,14 @@ core::Result<PrefillSliceOutput> NemotronHMoeRunner::prefill_slice(const Prefill
         if (snap_target > cursor && cursor + chunk > snap_target) {
             chunk = snap_target - cursor;
         }
+        if (elastic_kv_ctrl_.enabled() && kv_mgr_.config().has_far_full_pool()) {
+            if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
+                return dq;
+            }
+            const uint32_t avail_near =
+                kv_mgr_.stats().free_full_blocks + kv_mgr_.reclaimable_full_blocks();
+            chunk = kv::compute_elastic_kv_prefill_chunk(chunk, avail_near);
+        }
         const bool is_final  = (cursor + chunk == total_n);
         auto alloc_res       = kv_mgr_.allocate_slots(req.seq_id, chunk);
         if (!alloc_res.ok()) return alloc_res.status();
@@ -4407,6 +4619,11 @@ core::Result<PrefillSliceOutput> NemotronHMoeRunner::prefill_slice(const Prefill
         }
         cursor        += chunk;
         prefilled_now += chunk;
+        if (elastic_kv_ctrl_.enabled()) {
+            if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
+                return dq;
+            }
+        }
         if (snap_policy.sync_snapshot) {
             if (snap_target > 0u && cursor == snap_target) {
                 if (snapshot_recurrent_prefix(rec_slot, req.full_prompt_tokens.subspan(0u, snap_target)).ok()) {
@@ -4473,6 +4690,11 @@ core::Result<StepOutput> NemotronHMoeRunner::decode_step(const ForwardRequest& r
     if (!rec_res.ok()) return rec_res.status();
     const uint32_t rec_slot = rec_res.value();
 
+    if (elastic_kv_ctrl_.enabled()) {
+        if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
+            return dq;
+        }
+    }
     auto alloc_res = kv_mgr_.allocate_slots(req.seq_id, 1u);
     if (!alloc_res.ok()) return alloc_res.status();
     const auto& alloc = alloc_res.value();
@@ -4499,6 +4721,12 @@ core::Result<StepOutput> NemotronHMoeRunner::decode_step(const ForwardRequest& r
         if (should_save_recurrent_block_checkpoint(
                 n_mamba_layers_, allow_pc, alloc.new_len, seq_ckpt_ring_[req.seq_id].max_len(), last_snap)) {
             (void)save_rec_checkpoint_all_ranks(req.seq_id, rec_slot, alloc.new_len);
+        }
+    }
+
+    if (elastic_kv_ctrl_.enabled()) {
+        if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
+            return dq;
         }
     }
 
@@ -4611,9 +4839,13 @@ core::Status NemotronHMoeRunner::record_single_gpu_batched_decode(
             abi.B                   = B;
             abi.max_n_kv_hint       = max_n_kv_hint;
             abi.split_k_override    = gemm_split_k_override_;
-            abi.fa2_splits_override = fa2_splits_override;
+            abi.fa2_splits_override = (lp.far_k_pool_dev != nullptr) ? 0u : fa2_splits_override;
             abi.lora_hook           = load_cfg_.lora_hook;
             abi.profiler            = &roofline_profiler_;
+            abi.far_k_pool_dev      = lp.far_k_pool_dev;
+            abi.far_v_pool_dev      = lp.far_v_pool_dev;
+            abi.far_k_dtype         = load_cfg_.elastic_kv.far_k_dtype;
+            abi.far_v_dtype         = load_cfg_.elastic_kv.far_v_dtype;
             if (auto st = layer.attn.forward_local_batched(stream, abi, asb); !st.ok()) return st;
         }
 
@@ -4788,10 +5020,14 @@ core::Status NemotronHMoeRunner::record_tp2_p2p_batched_decode_rank(
             abi.B                   = B;
             abi.max_n_kv_hint       = max_n_kv_hint;
             abi.split_k_override    = gemm_split_k_override_;
-            abi.fa2_splits_override = fa2_splits_override;
+            abi.fa2_splits_override = (lp.far_k_pool_dev != nullptr) ? 0u : fa2_splits_override;
             abi.lora_hook           = load_cfg_.lora_hook;
             abi.profiler            = (r == 0u) ? &roofline_profiler_ : nullptr;
             abi.peer_push_f16       = use_fused_pp ? &pp : nullptr;
+            abi.far_k_pool_dev      = lp.far_k_pool_dev;
+            abi.far_v_pool_dev      = lp.far_v_pool_dev;
+            abi.far_k_dtype         = load_cfg_.elastic_kv.far_k_dtype;
+            abi.far_v_dtype         = load_cfg_.elastic_kv.far_v_dtype;
             if (auto st = layer.attn.forward_local_batched(stream, abi, asb); !st.ok()) return st;
             if (!use_fused_pp) {
                 if (auto st = kernels::launch_push_peer_and_signal_f32_to_f16(
@@ -4905,6 +5141,12 @@ core::Result<BatchDecodeOutput> NemotronHMoeRunner::decode_batch(const BatchDeco
     std::vector<uint32_t> packed_gram;
     uint32_t max_seq_len = 0u;
 
+    if (elastic_kv_ctrl_.enabled()) {
+        if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
+            return dq;
+        }
+    }
+
     for (uint32_t b = 0u; b < B; ++b) {
         const auto& item = req.items[b];
         toks[b]          = item.token_id;
@@ -4912,6 +5154,11 @@ core::Result<BatchDecodeOutput> NemotronHMoeRunner::decode_batch(const BatchDeco
         if (!rr.ok()) return rr.status();
         rec_slots[b] = rr.value();
 
+        if (elastic_kv_ctrl_.enabled()) {
+            if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
+                return dq;
+            }
+        }
         auto alloc_res = kv_mgr_.allocate_slots(item.seq_id, 1u);
         if (!alloc_res.ok()) return alloc_res.status();
         const auto& alloc = alloc_res.value();
@@ -4954,6 +5201,20 @@ core::Result<BatchDecodeOutput> NemotronHMoeRunner::decode_batch(const BatchDeco
             packed_gram.resize(base + bm_w, 0xFFFFFFFFu);
             const size_t copy_w  = std::min<size_t>(item.grammar_bitmask.size(), bm_w);
             std::memcpy(packed_gram.data() + base, item.grammar_bitmask.data(), copy_w * sizeof(uint32_t));
+        }
+    }
+    if (elastic_kv_ctrl_.enabled()) {
+        // Refresh full block tables across all B slots in case a later slot triggered Elastic KV migration.
+        std::fill(packed_bt.begin(), packed_bt.end(), -1);
+        for (uint32_t b = 0u; b < B; ++b) {
+            const auto     fbt  = kv_mgr_.full_block_table(req.items[b].seq_id);
+            const uint32_t lblk = positions[b] / kernels::kKvBlockSize;
+            full_wpages[b]      = (lblk < fbt.size()) ? fbt[lblk] : 0;
+            const size_t n_copy = std::min<size_t>(fbt.size(), stride);
+            if (n_copy > 0u) {
+                std::memcpy(packed_bt.data() + static_cast<size_t>(b) * stride,
+                            fbt.data(), n_copy * sizeof(int32_t));
+            }
         }
     }
 
@@ -5235,8 +5496,12 @@ core::Result<BatchDecodeOutput> NemotronHMoeRunner::decode_batch(const BatchDeco
                         abi.B                   = B;
                         abi.max_n_kv_hint       = n_kv_hint;
                         abi.split_k_override    = gemm_split_k_override_;
-                        abi.fa2_splits_override = fa2_splits;
+                        abi.fa2_splits_override = (lp.far_k_pool_dev != nullptr) ? 0u : fa2_splits;
                         abi.lora_hook           = load_cfg_.lora_hook;
+                        abi.far_k_pool_dev      = lp.far_k_pool_dev;
+                        abi.far_v_pool_dev      = lp.far_v_pool_dev;
+                        abi.far_k_dtype         = load_cfg_.elastic_kv.far_k_dtype;
+                        abi.far_v_dtype         = load_cfg_.elastic_kv.far_v_dtype;
                         return layer.attn.forward_local_batched(strm, abi, asb);
                     }); !st.ok()) {
                     hot_loop_violations_ += guard.violation_count();
@@ -5357,6 +5622,11 @@ core::Result<BatchDecodeOutput> NemotronHMoeRunner::decode_batch(const BatchDeco
             }
         }
     }
+    if (elastic_kv_ctrl_.enabled()) {
+        if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
+            return dq;
+        }
+    }
     return out;
 #endif
 }
@@ -5385,6 +5655,11 @@ core::Result<StepOutput> NemotronHMoeRunner::verify_tree_with_constraints_impl(
     if (!rec_res.ok()) return rec_res.status();
     const uint32_t rec_slot = rec_res.value();
 
+    if (elastic_kv_ctrl_.enabled()) {
+        if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
+            return dq;
+        }
+    }
     const uint32_t base_len = kv_mgr_.seq_len(seq_id);
     auto alloc_res          = kv_mgr_.allocate_slots(seq_id, T_pad);
     if (!alloc_res.ok()) return alloc_res.status();
@@ -5475,6 +5750,12 @@ core::Result<StepOutput> NemotronHMoeRunner::verify_tree_with_constraints_impl(
             if (s >= 0 && static_cast<uint32_t>(s) < n_nodes) {
                 seq_tokens_[seq_id].push_back(validated.tokens[static_cast<size_t>(s)]);
             }
+        }
+    }
+
+    if (elastic_kv_ctrl_.enabled()) {
+        if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
+            return dq;
         }
     }
 
@@ -5884,7 +6165,16 @@ core::Result<kv::KvPrefixSnapshot> NemotronHMoeRunner::export_prefix_kv_with_swa
     if (kv_mgr_.has_seq(seq_id) && kv_mgr_.seq_len(seq_id) >= n_toks) {
         const auto bt = kv_mgr_.full_block_table(seq_id);
         if (bt.size() >= n_blks) {
-            full_blocks.assign(bt.begin(), bt.begin() + static_cast<std::ptrdiff_t>(n_blks));
+            bool any_far = false;
+            for (uint32_t bi = 0u; bi < n_blks; ++bi) {
+                if (kv::is_encoded_far_block(bt[bi])) {
+                    any_far = true;
+                    break;
+                }
+            }
+            if (!any_far) {
+                full_blocks.assign(bt.begin(), bt.begin() + static_cast<std::ptrdiff_t>(n_blks));
+            }
         }
     }
     if (full_blocks.empty()) {
@@ -6145,6 +6435,7 @@ void NemotronHMoeRunner::clear_kv() noexcept {
     (void)tp_world_.synchronize_all();
     prefix_tree_.clear();
     kv_mgr_.reset_all();
+    elastic_kv_ctrl_.reset_all();
     recurrent_prefix_cache_.clear();
     seq_tokens_.clear();
     seq_to_rec_slot_.clear();
@@ -6275,6 +6566,13 @@ RunnerTelemetry NemotronHMoeRunner::telemetry() const noexcept {
     t.last_prefill_nkv_bucket    = last_prefill_nkv_bucket_;
     t.last_prefill_fitted_ubatch = last_prefill_fitted_ubatch_;
     t.spec_prefill_evict_cycles  = spec_prefill_evict_cycles_;
+    if (elastic_kv_ctrl_.enabled()) {
+        const auto es = elastic_kv_ctrl_.stats();
+        t.elastic_kv_blocks_downquantized = es.blocks_downquantized;
+        t.elastic_kv_bytes_saved          = es.bytes_saved_estimate;
+        t.elastic_kv_pressure_events      = es.pressure_events;
+        t.elastic_kv_active_far_blocks    = es.active_far_blocks;
+    }
     t.tp_allreduce               = tp_world_.allreduce_stats();
 
     const auto kvs = kv_mgr_.stats();
